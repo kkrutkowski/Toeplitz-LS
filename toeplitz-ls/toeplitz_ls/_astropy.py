@@ -146,6 +146,29 @@ _ASTROPY_METHODS = {
 }
 
 
+def _auto_grid_for_tls(main_mod, freq_1d, assume_regular_frequency, fit_mean, normalization, method_kwds):
+    """Return ``(f0, df, Nf)`` when ``method='auto'`` can safely use ``'tls'``."""
+    if not fit_mean:
+        return None
+    if not isinstance(normalization, str) or normalization.strip().lower() not in _ALLOWED_NORMALIZATIONS:
+        return None
+    if method_kwds and not (set(method_kwds) <= _ALLOWED_METHOD_KWDS):
+        return None
+    if freq_1d.size == 0:
+        return None
+    try:
+        f0, df, Nf = main_mod._get_frequency_grid(freq_1d, assume_regular_frequency)
+    except ValueError:
+        return None
+    f0_val = float(f0)
+    df_val = float(df)
+    if not math.isfinite(f0_val) or f0_val < 0.0:
+        return None
+    if Nf > 1 and (not math.isfinite(df_val) or df_val <= 0.0):
+        return None
+    return f0, df, Nf
+
+
 def _patch_astropy_main(main_mod):
     with _PATCH_LOCK:
         if not getattr(main_mod, "_toeplitz_ls_patched", False):
@@ -177,13 +200,32 @@ def _patch_astropy_main(main_mod):
                 method_kwds=None,
                 nterms=1,
             ):
-                if method in _ASTROPY_METHODS:
+                resolved_method = None
+                grid = None
+                output_shape = None
+                if frequency is not None:
                     freq = np.asarray(frequency)
                     output_shape = freq.shape
                     freq_1d = freq.ravel()
-                    f0, df, Nf = main_mod._get_frequency_grid(freq_1d, assume_regular_frequency)
+                    if method in _ASTROPY_METHODS:
+                        resolved_method = method
+                        grid = main_mod._get_frequency_grid(freq_1d, assume_regular_frequency)
+                    elif method == "auto":
+                        grid = _auto_grid_for_tls(
+                            main_mod,
+                            freq_1d,
+                            assume_regular_frequency,
+                            fit_mean,
+                            normalization,
+                            method_kwds,
+                        )
+                        if grid is not None:
+                            resolved_method = "tls"
+
+                if resolved_method is not None and grid is not None:
+                    f0, df, Nf = grid
                     kwds = dict(method_kwds or {})
-                    power = _ASTROPY_METHODS[method](
+                    power = _ASTROPY_METHODS[resolved_method](
                         t,
                         y,
                         dy,

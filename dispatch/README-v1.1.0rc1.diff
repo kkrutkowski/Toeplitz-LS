@@ -1,0 +1,105 @@
+--- a/README.md
++++ b/README.md
+@@ -2,6 +2,7 @@
+ 
+ Reference implementation of the multiharmonic least-squares periodogram
+ (AoVMH(W) / FastChi²) algorithm described in [Rutkowski & Poleski (2026)](https://arxiv.org/abs/2611.20300) using a blocked NuFFT and a fast Toeplitz solver.
++Works as a drop-in default backend for `astropy.timeseries.LombScargle`, releases the GIL across its `ctypes` C/Vulkan calls even on standard (non-free-threaded) Python builds, and ships built-in GPU acceleration via Vulkan offload.
+ 
+ [![PyPI version](https://img.shields.io/pypi/v/toeplitz-ls.svg)](https://pypi.org/project/toeplitz-ls/)
+ [![arXiv](https://img.shields.io/badge/arXiv-2611.20300-b31b1b.svg)](https://arxiv.org/abs/2611.20300)
+@@ -46,6 +47,28 @@
+ variant, and `TOEPLITZ_LS_DISPATCH=list` prints the available variants.
+ 
+ ## Usage
++
++### Drop-in `astropy.timeseries.LombScargle` interface
++
++Importing `toeplitz_ls` lazily hooks `astropy.timeseries.LombScargle` (with zero import overhead when Astropy is unused), registers `"tls"` (FP64), `"tlsf"` (FP32), and `"tlsh"` (FP16 compute, FP64 output), and sets `"tls"` as the default `"auto"` backend on regular frequency grids (falling back to Astropy for irregular grids or `fit_mean=False`):
++
++```python
++import toeplitz_ls
++from astropy.timeseries import LombScargle
++
++# Uses "tls" automatically for regular frequency grids (single- or multi-harmonic)
++frequency, power = LombScargle(t, y, dy, nterms=3).autopower()
++
++# Or choose single/half precision or solver options explicitly:
++frequency, power = LombScargle(t, y, dy, nterms=3).autopower(
++    method="tlsf",
++    method_kwds={"backend": "pswf43", "solver": "levinson"},
++)
++```
++
++Astropy normalizations (`"standard"`, `"model"`, `"log"`, `"psd"`), `"anova"`, `"nll"`, weighted errors (`dy`), and `astropy.units.Quantity` inputs/outputs are all supported; degenerate Toeplitz bins report `0.0` instead of `NaN`.
++
++### Native `toeplitz_ls` API
+ 
+ The package exposes two periodogram families. The FastChi2/AoVMH modules
+ (`tlsf`, `tls`, `tlsdd`) use the Toeplitz least-squares solve. The IHS modules
+@@ -145,11 +168,11 @@
+ 
+ ## Free-threaded (GIL-free) Python support
+ 
+-The library is written almost exclusively in C and called through `ctypes`, so
+-independent `power()`/`autopower()` calls release the GIL and can run in
+-parallel from a `ThreadPoolExecutor`. Multithreading is therefore expected to
+-give major performance gains even on regular CPython; for optimum performance,
+-use a free-threaded build (PEP 703, optional since Python 3.13).
++Every C and Vulkan entrypoint is called through `ctypes`, which releases the GIL
++even on regular (non-GIL-free) CPython builds. Independent `power()`/`autopower()`
++calls therefore run concurrently in a `ThreadPoolExecutor` with real multi-core
++speedups on standard Python as well as free-threaded builds (PEP 703, optional
++since Python 3.13).
+ 
+ mpmath is not thread-safe by default. When using `tlsdd` in a multithreaded
+ context, each worker should keep its own `mp` context via `mpmath.workprec()`
+@@ -211,7 +234,17 @@
+ plt.show()
+ ```
+ 
+-### Example usage with an OGLE-BLAP light curve
++## GPU offload (Vulkan)
++
++Release wheels bundle built-in Vulkan compute offload under `toeplitz_ls.offload.vulkan`,
++supporting NVIDIA, AMD, Intel, and Apple (MoltenVK) GPUs with no external CUDA/ROCm
++SDK required (source builds from sdist also compile it automatically when `glslc`
++and `spirv-tools` are installed). Each wrapper mirrors the CPU API with `device`
++as its first argument: `list_devices()`, FastChi2 modules (`tlsh` FP16, `tlsf` FP32,
++`tlsdf` Dekker double-float for GPUs without native FP64, and `tls` FP64), and IHS
++modules (`ihsh`, `ihsf`, `ihsdf`, `ihs`).
++
++### Example usage with Vulkan `tlsdf` on an OGLE-BLAP light curve
+ 
+ ```python
+ from pathlib import Path
+@@ -219,7 +252,8 @@
+ from urllib.request import urlretrieve
+ 
+ import numpy as np
+-from toeplitz_ls import tlsf, get_peaks
++from toeplitz_ls import get_peaks
++from toeplitz_ls.offload.vulkan import list_devices, tlsdf
+ 
+ url = "https://www.astrouw.edu.pl/ogle/ogle4/OCVS/BLAP/phot/phot_ogle4/I/OGLE-BLAP-035.dat"
+ 
+@@ -229,14 +263,15 @@
+     t, y, _dy = np.loadtxt(data_path, unpack=True)
+ 
+ t = t - t.min()
+-
+-# BLAPs require high-frequency search. Ignore the photometric error estimates here.
+-freq, power, cond = tlsf.autopower(
++dev_id = list_devices()[0].id
++
++# BLAPs require high-frequency search. Run Dekker double-float on the first Vulkan GPU.
++freq, power, cond = tlsdf.autopower(
++    dev_id,
+     t, y, dy=None,
+     fmax=100,
+     nterms=3,
+     oversampling=5,
+-    solver="levinson",  # or 'zohar', 'bareiss', 'ldlt', 'svd'
+     normalization="anova",
+     autonan=False,
+ )

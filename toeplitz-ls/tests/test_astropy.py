@@ -296,3 +296,32 @@ class TestAstropy8Integration:
                 backend_fn(t, y, dy, bad_f0, 0.1, 16, nterms=1)
         with pytest.raises(ValueError, match="positive|steps"):
             backend_fn(t, y, dy, 0.5, float("nan"), 16, nterms=1)
+
+    @pytest.mark.parametrize("nterms", [1, 3])
+    @pytest.mark.parametrize("normalization", ["standard", "model", "log", "psd"])
+    def test_auto_defaults_to_tls_on_regular_grid(self, nterms, normalization):
+        t, y, dy, _ = _make_signal(M=250, seed=505)
+        ls = LombScargle(t, y, dy, nterms=nterms, normalization=normalization)
+
+        f_auto, p_auto = ls.autopower(minimum_frequency=0.05, maximum_frequency=1.2)
+        f_tls, p_tls = ls.autopower(method="tls", minimum_frequency=0.05, maximum_frequency=1.2)
+        np.testing.assert_array_equal(f_auto, f_tls)
+        np.testing.assert_array_equal(p_auto, p_tls)
+
+        # Even short regular grids (<= 200 points) route method='auto' to 'tls'.
+        small_freqs = np.linspace(0.1, 1.0, 48)
+        np.testing.assert_array_equal(ls.power(small_freqs), ls.power(small_freqs, method="tls"))
+
+    def test_auto_falls_back_when_tls_inapplicable(self):
+        t, y, dy, _ = _make_signal(M=120, seed=606)
+
+        # Irregular frequency grid falls back to Astropy instead of raising.
+        irregular = np.array([0.1, 0.2, 0.35, 0.5, 0.8])
+        p_irreg = LombScargle(t, y, dy).power(irregular)
+        assert p_irreg.shape == irregular.shape
+        assert np.all(np.isfinite(p_irreg))
+
+        # fit_mean=False falls back to Astropy rather than rejecting method='auto'.
+        freq, p_nomean = LombScargle(t, y, dy, fit_mean=False).autopower(minimum_frequency=0.1, maximum_frequency=1.0)
+        assert p_nomean.shape == freq.shape
+        assert np.all(np.isfinite(p_nomean))

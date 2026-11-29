@@ -123,7 +123,7 @@ def stage(version: str) -> Path:
     staging.mkdir(parents=True)
 
     (staging / "PKG-INFO").write_text(P.metadata(version), encoding="utf-8")
-    shutil.copyfile(P.README, staging / "README.md")
+    (staging / "README.md").write_text(P.readme_text(version), encoding="utf-8")
     shutil.copyfile(P.LICENSE, staging / "LICENSE")
     (staging / "pyproject.toml").write_text(pyproject(version), encoding="utf-8")
     shutil.copyfile(BACKEND, staging / "tls_source_build.py")
