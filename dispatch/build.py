@@ -174,14 +174,64 @@ def _empty_depth_table(path: Path, note: str) -> Path:
 
 
 def _measure_inputs(tc, variant, workdir: Path, *, note: str) -> tuple[Path, Path]:
-    """Compile and run the scaling generator and the depth tuner for `variant`."""
+    """Compile and run the depth tuner and the scaling generator for `variant`."""
     workdir.mkdir(parents=True, exist_ok=True)
     scaling_dir = workdir / "scaling"
     scaling_dir.mkdir(parents=True, exist_ok=True)
     header = scaling_dir / "scaling.h"
     header.write_text("")
 
-    # Objects for the generator/tuner: no PIC needed, but the same flags.
+    # Objects for the depth tuner: untuned nanofft (bench_fuse measures
+    # execute_raw directly, so it must not itself be built against a table).
+    untuned_nanofft = {}
+    for define, tag in PRECISIONS:
+        obj = workdir / f"nanofft-untuned-{tag}.o"
+        _run_quietly(
+            env=tc.env,
+            cmd=compile_command(
+                tc,
+                src=SRC / "nanofft.c",
+                obj=obj,
+                variant=variant,
+                define=define,
+                include_dirs=[INCLUDE],
+                dd=(define == "DOUBLE_DOUBLE"),
+            ),
+        )
+        untuned_nanofft[tag] = obj
+    tuning_obj = workdir / "tuning.o"
+    _run_quietly(
+        compile_command(tc, src=SRC / "tuning.c", obj=tuning_obj, variant=variant, define="", include_dirs=[INCLUDE], dd=False),
+        env=tc.env,
+    )
+
+    tuner = workdir / "bench_fuse"
+    tuner_src = ROOT / "tests" / "bench_fuse.c"
+    cmd = [*tc.cc, *tc.cflags, *variant.cflags, "-std=gnu11", "-O3", "-ffast-math", "-I" + str(INCLUDE)]
+    if tc.sysroot:
+        cmd.append("--sysroot=" + tc.sysroot)
+    cmd += ["-L" + d for d in tc.lib_dirs]
+    cmd += [
+        str(tuner_src),
+        str(untuned_nanofft["f"]),
+        str(untuned_nanofft["d"]),
+        str(untuned_nanofft["dd"]),
+        str(untuned_nanofft["h"]),
+        str(tuning_obj),
+        "-o",
+        str(tuner),
+        "-lm",
+    ]
+    _run_quietly(cmd)
+
+    table = workdir / "nanofft_depth_table.h"
+    budget = ["--layouts", "16", "--reps", "8", "--minlog", "6", "--maxlog", "18"]
+    env = dict(os.environ)
+    env.update(tc.env)
+    subprocess.run([str(tuner), "--tune", *budget, "--emit", str(table), "--note", note], cwd=workdir, check=True, env=env)
+
+    # Recompile nanofft (plus nufft1) with the tuned depth table baked in so
+    # scaling.h calibrates the same schedules the final variant objects run.
     objs = {}
     for src_name in ("nanofft", "nufft1"):
         for define, tag in PRECISIONS:
@@ -196,16 +246,13 @@ def _measure_inputs(tc, variant, workdir: Path, *, note: str) -> tuple[Path, Pat
                     define=define,
                     include_dirs=[INCLUDE, scaling_dir],
                     dd=(define == "DOUBLE_DOUBLE"),
+                    depth_include=workdir,
                 ),
             )
             objs[(src_name, tag)] = obj
-    tuning_obj = workdir / "tuning.o"
-    _run_quietly(
-        compile_command(tc, src=SRC / "tuning.c", obj=tuning_obj, variant=variant, define="", include_dirs=[INCLUDE, scaling_dir], dd=False), env=tc.env
-    )
 
     # scaling.h: the generator appends one precision's constants per run.
-    for (define, tag), precision in zip(PRECISIONS, ("Single", "Double", "Double-Double", "Half")):
+    for define, tag in PRECISIONS:
         gen = workdir / f"scaling-{tag}"
         cmd = [
             *tc.cc,
@@ -228,32 +275,6 @@ def _measure_inputs(tc, variant, workdir: Path, *, note: str) -> tuple[Path, Pat
         env.update(tc.env)
         subprocess.run([str(gen)], cwd=scaling_dir, check=True, stdout=subprocess.DEVNULL, env=env)
 
-    # Depth table: the tuner measures execute_raw, so it must not itself be
-    # built against a table.
-    tuner = workdir / "bench_fuse"
-    tuner_src = ROOT / "tests" / "bench_fuse.c"
-    cmd = [*tc.cc, *tc.cflags, *variant.cflags, "-std=gnu11", "-O3", "-ffast-math", "-I" + str(INCLUDE), "-I" + str(scaling_dir)]
-    if tc.sysroot:
-        cmd.append("--sysroot=" + tc.sysroot)
-    cmd += ["-L" + d for d in tc.lib_dirs]
-    cmd += [
-        str(tuner_src),
-        str(objs[("nanofft", "f")]),
-        str(objs[("nanofft", "d")]),
-        str(objs[("nanofft", "dd")]),
-        str(objs[("nanofft", "h")]),
-        str(tuning_obj),
-        "-o",
-        str(tuner),
-        "-lm",
-    ]
-    _run_quietly(cmd)
-
-    table = workdir / "nanofft_depth_table.h"
-    budget = ["--layouts", "16", "--reps", "8", "--minlog", "6", "--maxlog", "18"]
-    env = dict(os.environ)
-    env.update(tc.env)
-    subprocess.run([str(tuner), "--tune", *budget, "--emit", str(table), "--note", note], cwd=workdir, check=True, env=env)
     return header, table
 
 

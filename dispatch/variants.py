@@ -12,11 +12,9 @@ in ihsnpeaks (``dispatch/variants.py``) and lets one variant accept ISA
 aliases (Linux reports ``abm`` where the ISA says ``lzcnt``, Windows reports
 ``sse4_2`` where the level name is ``x86-64-v2``).
 
-The requirement sets are per platform on purpose: Linux can assert the full
-x86-64-vN feature list from /proc/cpuinfo, while Windows only exposes a
-handful of IsProcessorFeaturePresent bits and macOS only a few sysctl
-strings, so those wheels ask for the strongest feature each OS can actually
-confirm and leave the rest to the baseline library.
+The requirement sets use the full ISA feature conjunctions on every x86-64
+platform because ``tls_cpu_features()`` in ``src/cpu_features.c`` queries
+CPUID and XCR0 directly on Linux, Windows, and macOS alike.
 """
 
 from __future__ import annotations
@@ -49,6 +47,32 @@ class Variant:
         return f"libtls-{self.name}"
 
 
+_X86_V2_REQUIRES: tuple[tuple[str, ...], ...] = (("sse4_2",), ("popcnt",), ("cx16",))
+_X86_V2_AVX_REQUIRES: tuple[tuple[str, ...], ...] = (*_X86_V2_REQUIRES, ("avx",), ("xsave",))
+_X86_V3_REQUIRES: tuple[tuple[str, ...], ...] = (
+    *_X86_V2_AVX_REQUIRES,
+    ("avx2",),
+    ("fma",),
+    ("bmi1",),
+    ("bmi2",),
+    ("f16c",),
+    ("lzcnt",),
+    ("movbe",),
+)
+_X86_V4_REQUIRES: tuple[tuple[str, ...], ...] = (
+    *_X86_V3_REQUIRES,
+    ("avx512f",),
+    ("avx512bw",),
+    ("avx512cd",),
+    ("avx512dq",),
+    ("avx512vl",),
+)
+_X86_V4_FP16_REQUIRES: tuple[tuple[str, ...], ...] = (
+    *_X86_V4_REQUIRES,
+    ("avx512_fp16", "avx512fp16"),
+)
+
+
 X86_VARIANTS: tuple[Variant, ...] = (
     Variant(
         name="x86-64",
@@ -62,112 +86,73 @@ X86_VARIANTS: tuple[Variant, ...] = (
         name="x86-64-v2",
         arch="x86_64",
         cflags=("-march=x86-64-v2", "-mtune=generic"),
-        requires=(("sse4_2",), ("popcnt",), ("cx16",)),
+        requires=_X86_V2_REQUIRES,
         clang_cl_flags=("-march=x86-64-v2",),
     ),
     Variant(
         name="x86-64-v2+avx",
         arch="x86_64",
         cflags=("-march=x86-64-v2", "-mavx", "-mxsave", "-mtune=generic"),
-        requires=(("sse4_2",), ("popcnt",), ("cx16",), ("avx",), ("xsave",)),
+        requires=_X86_V2_AVX_REQUIRES,
         clang_cl_flags=("-march=x86-64-v2", "-mavx", "-mxsave"),
     ),
     Variant(
         name="x86-64-v3",
         arch="x86_64",
         cflags=("-march=x86-64-v3", "-mtune=generic"),
-        requires=(("sse4_2",), ("popcnt",), ("cx16",), ("avx",), ("xsave",), ("avx2",), ("fma",), ("bmi1",), ("bmi2",), ("f16c",), ("lzcnt",), ("movbe",)),
+        requires=_X86_V3_REQUIRES,
         clang_cl_flags=("-march=x86-64-v3",),
     ),
     Variant(
         name="x86-64-v4",
         arch="x86_64",
         cflags=("-march=x86-64-v4", "-mtune=generic"),
-        requires=(
-            ("sse4_2",),
-            ("popcnt",),
-            ("cx16",),
-            ("avx",),
-            ("xsave",),
-            ("avx2",),
-            ("fma",),
-            ("bmi1",),
-            ("bmi2",),
-            ("f16c",),
-            ("lzcnt",),
-            ("movbe",),
-            ("avx512f",),
-            ("avx512bw",),
-            ("avx512cd",),
-            ("avx512dq",),
-            ("avx512vl",),
-        ),
+        requires=_X86_V4_REQUIRES,
         clang_cl_flags=("-march=x86-64-v4",),
     ),
     Variant(
         name="x86-64-v4+fp16",
         arch="x86_64",
         cflags=("-march=x86-64-v4", "-mavx512fp16", "-mtune=generic"),
-        requires=(
-            ("sse4_2",),
-            ("popcnt",),
-            ("cx16",),
-            ("avx",),
-            ("xsave",),
-            ("avx2",),
-            ("fma",),
-            ("bmi1",),
-            ("bmi2",),
-            ("f16c",),
-            ("lzcnt",),
-            ("movbe",),
-            ("avx512f",),
-            ("avx512bw",),
-            ("avx512cd",),
-            ("avx512dq",),
-            ("avx512vl",),
-            ("avx512_fp16", "avx512fp16"),
-        ),
+        requires=_X86_V4_FP16_REQUIRES,
         clang_cl_flags=("-march=x86-64-v4", "-mavx512fp16"),
     ),
 )
 
-# Windows and macOS expose far fewer queryable features; the requirement sets
-# below only ask for what each OS can actually confirm.
 X86_VARIANTS_WINDOWS: tuple[Variant, ...] = (
     Variant(name="x86-64", arch="x86_64", cflags=("-march=x86-64",), requires=(), clang_cl_flags=("-march=x86-64",)),
-    Variant(name="x86-64-v2", arch="x86_64", cflags=("-march=x86-64-v2",), requires=(("sse4_2",),), clang_cl_flags=("-march=x86-64-v2",)),
+    Variant(name="x86-64-v2", arch="x86_64", cflags=("-march=x86-64-v2",), requires=_X86_V2_REQUIRES, clang_cl_flags=("-march=x86-64-v2",)),
     Variant(
         name="x86-64-v2+avx",
         arch="x86_64",
-        cflags=("-march=x86-64-v2", "-mavx"),
-        requires=(("sse4_2",), ("avx",)),
-        clang_cl_flags=("-march=x86-64-v2", "-mavx"),
+        cflags=("-march=x86-64-v2", "-mavx", "-mxsave"),
+        requires=_X86_V2_AVX_REQUIRES,
+        clang_cl_flags=("-march=x86-64-v2", "-mavx", "-mxsave"),
     ),
-    Variant(name="x86-64-v3", arch="x86_64", cflags=("-march=x86-64-v3",), requires=(("avx2",),), clang_cl_flags=("-march=x86-64-v3",)),
-    Variant(name="x86-64-v4", arch="x86_64", cflags=("-march=x86-64-v4",), requires=(("avx512f",),), clang_cl_flags=("-march=x86-64-v4",)),
+    Variant(name="x86-64-v3", arch="x86_64", cflags=("-march=x86-64-v3",), requires=_X86_V3_REQUIRES, clang_cl_flags=("-march=x86-64-v3",)),
+    Variant(name="x86-64-v4", arch="x86_64", cflags=("-march=x86-64-v4",), requires=_X86_V4_REQUIRES, clang_cl_flags=("-march=x86-64-v4",)),
     Variant(
         name="x86-64-v4+fp16",
         arch="x86_64",
         cflags=("-march=x86-64-v4", "-mavx512fp16"),
-        requires=(("avx512f",), ("avx512_fp16", "avx512fp16")),
+        requires=_X86_V4_FP16_REQUIRES,
         clang_cl_flags=("-march=x86-64-v4", "-mavx512fp16"),
     ),
 )
 
-# zig spells the microarchitecture levels with LLVM CPU names; `westmere` is
-# the closest match to "x86-64-v2 plus AVX" (AVX, no AVX2).
+# zig spells the microarchitecture levels with LLVM CPU names; layer -mavx
+# -mxsave onto x86_64_v2 just like -mavx512fp16 layers onto x86_64_v4.
 X86_VARIANTS_MACOS: tuple[Variant, ...] = (
     Variant(name="x86-64", arch="x86_64", cflags=("-mcpu=x86_64",), requires=()),
-    Variant(name="x86-64-v2", arch="x86_64", cflags=("-mcpu=x86_64_v2",), requires=(("sse4_2",),)),
-    Variant(name="x86-64-v2+avx", arch="x86_64", cflags=("-mcpu=westmere",), requires=(("sse4_2",), ("avx",))),
-    Variant(name="x86-64-v3", arch="x86_64", cflags=("-mcpu=x86_64_v3",), requires=(("avx2",),)),
-    Variant(name="x86-64-v4", arch="x86_64", cflags=("-mcpu=x86_64_v4",), requires=(("avx512f",),)),
+    Variant(name="x86-64-v2", arch="x86_64", cflags=("-mcpu=x86_64_v2",), requires=_X86_V2_REQUIRES),
+    Variant(name="x86-64-v2+avx", arch="x86_64", cflags=("-mcpu=x86_64_v2", "-mavx", "-mxsave"), requires=_X86_V2_AVX_REQUIRES),
+    Variant(name="x86-64-v3", arch="x86_64", cflags=("-mcpu=x86_64_v3",), requires=_X86_V3_REQUIRES),
+    Variant(name="x86-64-v4", arch="x86_64", cflags=("-mcpu=x86_64_v4",), requires=_X86_V4_REQUIRES),
     Variant(
         name="x86-64-v4+fp16",
         arch="x86_64",
         cflags=("-mcpu=x86_64_v4", "-mavx512fp16"),
-        requires=(("avx512f",), ("avx512_fp16", "avx512fp16")),
+        requires=_X86_V4_FP16_REQUIRES,
     ),
 )
 

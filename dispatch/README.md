@@ -24,11 +24,11 @@ supports.
 
 | wheel | toolchain | variants |
 |---|---|---|
-| `manylinux_2_17_x86_64`, `musllinux_1_2_x86_64` | gcc, glibc 2.17 sysroot / musl-gcc | `x86-64`, `x86-64-v2`, `x86-64-v2+avx`, `x86-64-v3`, `x86-64-v4` |
-| `manylinux_2_17_aarch64`, `musllinux_1_2_aarch64` | Debian cross gcc / musl.cc gcc | `armv8-a`, `armv8.2-a+sve-256`, `armv8.2-a+sve-512` |
-| `win_amd64` | clang-cl (MSVC ABI) + lld-link | `x86-64`, `x86-64-v2`, `x86-64-v2+avx`, `x86-64-v3`, `x86-64-v4` |
-| `win_arm64` | clang-cl (MSVC ABI) + lld-link | `armv8-a`, `armv8.2-a+sve-256`, `armv8.2-a+sve-512` |
-| `macosx_11_0_x86_64` | zig cc | `x86-64`, `x86-64-v2`, `x86-64-v2+avx`, `x86-64-v3`, `x86-64-v4` |
+| `manylinux_2_17_x86_64`, `musllinux_1_2_x86_64` | gcc, glibc 2.17 sysroot / musl-gcc | `x86-64`, `x86-64-v2`, `x86-64-v2+avx`, `x86-64-v3`, `x86-64-v4`, `x86-64-v4+fp16` |
+| `manylinux_2_17_aarch64`, `musllinux_1_2_aarch64` | Debian cross gcc / musl.cc gcc | `armv8-a`, `armv8.2-a+fp16`, `armv8.2-a+sve-256`, `armv8.2-a+sve-512` |
+| `win_amd64` | clang-cl (MSVC ABI) + lld-link | `x86-64`, `x86-64-v2`, `x86-64-v2+avx`, `x86-64-v3`, `x86-64-v4`, `x86-64-v4+fp16` |
+| `win_arm64` | clang-cl (MSVC ABI) + lld-link | `armv8-a`, `armv8.2-a+fp16`, `armv8.2-a+sve-256`, `armv8.2-a+sve-512` |
+| `macosx_11_0_x86_64` | zig cc | `x86-64`, `x86-64-v2`, `x86-64-v2+avx`, `x86-64-v3`, `x86-64-v4`, `x86-64-v4+fp16` |
 | `macosx_11_0_arm64` | zig cc | `armv8-a` |
 
 The dispatch axis is the **vector width** (`VEC_BYTES`), because that is what
@@ -50,12 +50,13 @@ turns into feature names before applying the manifest.  Windows'
 `IsProcessorFeaturePresent` and macOS' sysctl strings are still consulted, but
 only as extra hints — an unverifiable feature stays off, which degrades to the
 baseline instead of risking an illegal instruction.  Each variant's `requires`
-is a conjunction of single features (Linux checks the full level, Windows and
-macOS check what they can see), so `x86-64-v4` is only picked where AVX-512F,
-BW, CD, DQ and VL are all present.  Linux reports it through `prctl(PR_SVE_GET_VL)`; Windows
-only publishes a presence bit, so the dispatcher then calls the baseline
-library's `tls_probe_sve_vector_length()` (a single `cntb`) to get the length
-before choosing.
+is a conjunction of single features (checked uniformly across Linux, Windows,
+and macOS), so `x86-64-v4` is only picked where AVX-512F, BW, CD, DQ and VL are
+all present, and `x86-64-v4+fp16` additionally requires AVX-512 FP16.  Linux
+reports SVE length through `prctl(PR_SVE_GET_VL)`; Windows only publishes a
+presence bit, so the dispatcher then calls the baseline library's
+`tls_probe_sve_vector_length()` (a single `cntb`) to get the length before
+choosing.
 
 ## Building
 
@@ -238,124 +239,38 @@ number, because the standard normalization now zeros invalid R^2 bins.
 
 | wheel | variants run | runner |
 |---|---|---|
-| manylinux x86_64 | all 5 | native |
-| musllinux x86_64 | all 5 | native |
-| manylinux aarch64 | all 3 (SVE at VL 32/64) | qemu-aarch64 |
-| musllinux aarch64 | all 3 (SVE at VL 32/64) | qemu-aarch64 |
-| win_amd64 | all 5 | wine 10 |
-| macos x86_64 | all 5 | Darling |
+| manylinux x86_64 | 5 of 6 (`x86-64-v4+fp16` needs AVX-512 FP16) | native |
+| musllinux x86_64 | 5 of 6 (`x86-64-v4+fp16` needs AVX-512 FP16) | native |
+| manylinux aarch64 | all 4 (SVE at VL 32/64) | qemu-aarch64 |
+| musllinux aarch64 | all 4 (SVE at VL 32/64) | qemu-aarch64 |
+| win_amd64 | 5 of 6 (`x86-64-v4+fp16` needs AVX-512 FP16) | wine 10 |
+| macos x86_64 | 5 of 6 (`x86-64-v4+fp16` needs AVX-512 FP16) | Darling |
 | win_arm64 | none | -- |
 | macos arm64 | none | -- |
 
-26 of the 30 shipped libraries can be executed here.  The spread is the
-expected one: float32 peaks agree to ~1e-6 across vector widths and compilers,
-float64 sums to ~1e-15, and glibc/musl builds of the same variant are
-bit-identical, which is what a libc-independent, vector-width-driven kernel
-should look like.
+32 of the 37 shipped libraries are covered by x86_64 / aarch64 execution (28
+on hosts without AVX-512 FP16).  The spread is the expected one: float32 peaks
+agree to ~1e-6 across vector widths and compilers, float64 sums to ~1e-15, and
+glibc/musl builds of the same variant are bit-identical, which is what a
+libc-independent, vector-width-driven kernel should look like.
 
-The four that were only ABI-checked are the arm64 Windows DLLs and the arm64
-macOS dylib: neither wine nor Darling can run those ABIs.  Their *code* is
-covered -- the armv8-a variant is the same object as the Linux armv8-a build
-executed above, and the SVE-256/512 variants likewise -- so what remains
-unverified for them is the platform layer (PE/Mach-O loading on arm64, ad-hoc
-code signing) rather than the numerics.
-
-## Generated inputs: scaling and the fusion-depth table
-
-Two headers are *measured* rather than written by hand:
-
-* `scaling.h` — the cost-model calibration used by `chi2per` to size its work
-  arrays;
-* `nanofft_depth_table.h` — the per-grid FFT fusion depth (see the top-level
-  README).
-
-Both depend on the vector width, so each is measured once per width on the
-build host and copied to the variants that cannot execute there:
-
-* a variant that can run here (native x86_64, and the canonical variant of each
-  width) is measured directly;
-* every other variant borrows the measurement of the same vector width, and the
-  generated file records exactly which variant it came from;
-* with nothing to borrow, `scaling.h` falls back to `scaling_generic.h` and the
-  depth table to "all zero" (per-precision defaults).
-
-## Verifying
-
-```sh
-python3 -m dispatch.wheel --target <target> --check      # ABI only
-python3 -m dispatch.check  --wheel dist/<wheel> --target <target> --all-variants
-python3 -m dispatch.check  --all                          # every runnable wheel
-```
-
-`--all-variants` loads the wheel once per shipped variant and compares a small
-periodogram across them, which is the strongest check that the variants really
-are interchangeable.
-
-`--all` only covers wheels this host can load natively.  The other Linux
-targets execute through the C harness and an emulator, which needs the target
-sysroot the wheel was built against:
-
-```sh
-# glibc aarch64: its own loader lives in the manylinux sysroot
-python3 -m dispatch.check --wheel dist/*manylinux_2_17_aarch64.whl \
-    --target linux-aarch64-glibc --harness \
-    --runner "qemu-aarch64 -L $PWD/.toolchains/sysroot-glibc217-aarch64"
-
-# musl aarch64: the toolchain's ld-musl-aarch64.so.1 is an absolute symlink to
-# the host's /lib/libc.so, so name the real libc as the loader instead
-python3 -m dispatch.check --wheel dist/*musllinux_1_2_aarch64.whl \
-    --target linux-aarch64-musl --harness \
-    --runner "qemu-aarch64 $PWD/.toolchains/aarch64-linux-musl-cross/aarch64-linux-musl/lib/libc.so"
-
-# musl x86_64 runs natively, like glibc x86_64
-python3 -m dispatch.check --wheel dist/*musllinux_1_2_x86_64.whl \
-    --target linux-x86_64-musl --harness
-```
-
-Windows goes through wine (`--target win-amd64 --harness`, no `--runner`).  Wine
-puts its server socket under `/run/user/<uid>/wine` regardless of
-`$XDG_RUNTIME_DIR`, so a sandbox that mounts `/run/user` read-only cannot run
-it; nothing else is needed.
-
-macOS runs under [Darling](https://www.darlinghq.org) with a `dlopen`-based
-harness, since the packaged object is a dylib rather than something to link
-against:
-
-```sh
-zig cc -target x86_64-macos.11.0 -O2 tests/harness_dlopen.c -o .build/mac-harness/harness
-darling shell
-# Inside the Darling shell, with /path/to/Toeplitz-LS the absolute host path:
-/Volumes/SystemRoot/path/to/Toeplitz-LS/.build/mac-harness/harness \
-    "/Volumes/SystemRoot/path/to/Toeplitz-LS/.build/mac-harness/site/toeplitz_ls/_lib/libtls-x86-64.so"
-```
-
-Use `darling shell` for every Darling test.  Bare `darling` and `darling exec`
-are much slower and can appear to hang; do not use them.  The executable must
-be named by its *host* path, while arguments are resolved inside the container,
-where the host root appears at `/Volumes/SystemRoot`.  Darling is x86_64 only,
-so the arm64 macOS wheel and both arm64 Windows DLLs can only be ABI-checked
-here.
-
-### What has actually been executed
-
-Every library below was loaded through the C harness and produced the same
-periodogram from the same input.  The exact float32 peak and float64 sum are
-printed by `dispatch.check`; the release gate is cross-variant agreement, not a
-hard-coded number, because the standard normalization now zeros invalid R^2
-bins.  Not executed on any machine so far: the arm64 Windows DLLs and the arm64
-macOS dylib (no emulator runs those ABIs), which is why their ABI checks matter
-more.
+The five that are only ABI-checked are the four arm64 Windows DLLs and the
+arm64 macOS dylib: neither wine nor Darling can run those ABIs.  Their *code*
+is covered -- the armv8-a and armv8.2-a+fp16 variants use the same sources as
+the Linux builds executed above, and the SVE-256/512 variants likewise -- so
+what remains unverified for them is the platform layer (PE/Mach-O loading on
+arm64, ad-hoc code signing) rather than the numerics.
 
 The ABI checks are what earn the platform tag:
 
-* glibc: maximum `GLIBC_*` symbol version ≤ 2.17, `NEEDED` only `libc.so.6` and
-  `libm.so.6`;
+* glibc: maximum `GLIBC_*` symbol version ≤ 2.17, `NEEDED` only `libc.so.6`,
+  `libm.so.6`, `libgcc_s.so.1`, and the dynamic linker;
 * musl: `NEEDED` exactly `libc.musl-<arch>.so.1` (this is why the link line
   passes an explicitly named copy of the toolchain's libc);
 * Windows: PE machine type, undecorated exports, imports restricted to
-  `KERNEL32`/`api-ms-win-core-*`;
-* macOS: `minos >= 11.0`, an ad-hoc code signature on arm64, and only
-  `/usr/lib/libSystem.B.dylib`.
+  `KERNEL32`/`api-ms-win-core-*`/`api-ms-win-crt-*`/`ucrtbase.dll`;
+* macOS: `minos <= 11.0`, an ad-hoc code signature on arm64, and only
+  `/usr/lib/libSystem*` in `LC_LOAD_DYLIB`.
 
 Emulated runs (aarch64 under `qemu-aarch64`, Windows DLLs under `wine`) exercise
 the same sources and the same variant flags as the wheel; a target with no

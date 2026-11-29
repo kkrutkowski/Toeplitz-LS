@@ -103,7 +103,7 @@ def compile_library(build_dir: Path) -> Path:
         _run([_cc(), *flags, "-c", str(HERE / "src" / (source + ".c")), "-o", str(obj)])
         objects.append(obj)
 
-    library = build_dir / (PACKAGE + ".so")
+    library = build_dir / "tls.so"
     link = [_cc(), *flags, "-shared", "-o", str(library), *objects, "-lm"]
     if platform.system() == "Darwin":
         link += ["-Wl,-install_name,@loader_path/" + library.name, "-Wl,-S", "-Wl,-x"]

@@ -81,6 +81,10 @@ def read_version() -> str:
 # ---------------------------------------------------------------------------
 # ABI checks
 # ---------------------------------------------------------------------------
+def _macho_load_dylibs(headers: str) -> list[str]:
+    return re.findall(r"cmd LC_(?:LOAD|LOAD_WEAK|REEXPORT)_DYLIB\n.*?\n\s+name ([^ ]+)", headers)
+
+
 def check_abi(library: Path, target, *, is_vulkan: bool = False) -> list[str]:
     """Return human-readable findings; raise AbiError when the tag is not met."""
     notes = []
@@ -153,10 +157,8 @@ def check_abi(library: Path, target, *, is_vulkan: bool = False) -> list[str]:
             raise AbiError("%s requires macOS %s but the tag promises 11.0" % (library.name, minos.group(1)))
         if target.arch == "aarch64" and "LC_CODE_SIGNATURE" not in headers:
             raise AbiError("%s has no code signature (required to load on arm64 macOS)" % library.name)
-        dylibs = set(re.findall(r"name (/usr/lib/[^ ]+)", headers))
-        # /usr/lib/libSystem carries libc/libm; /usr/lib/dyld is the loader
-        # itself and always present.
-        unexpected = [d for d in dylibs if not (d.startswith("/usr/lib/libSystem") or d == "/usr/lib/dyld")]
+        dylibs = set(_macho_load_dylibs(headers))
+        unexpected = sorted(d for d in dylibs if not d.startswith("/usr/lib/libSystem"))
         if unexpected:
             raise AbiError("%s links non-system dylibs: %s" % (library.name, unexpected))
         notes.append("Mach-O %s, minos %s%s" % (target.arch, minos.group(1) if minos else "?", ", signed" if "LC_CODE_SIGNATURE" in headers else ""))
@@ -174,7 +176,7 @@ def check_moltenvk_abi(library: Path, target) -> list[str]:
     expected_cpu = "ARM64" if target.arch == "aarch64" else "X86_64"
     if expected_cpu not in headers:
         raise AbiError("%s does not match target arch %s" % (library.name, expected_cpu))
-    load_dylibs = re.findall(r"cmd LC_LOAD_DYLIB\n.*?\n\s+name ([^ ]+)", headers)
+    load_dylibs = _macho_load_dylibs(headers)
     unexpected = [d for d in load_dylibs if not (d.startswith("/System/Library/Frameworks/") or d.startswith("/usr/lib/"))]
     if unexpected:
         raise AbiError("%s links non-system dylibs: %s" % (library.name, unexpected))
