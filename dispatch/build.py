@@ -3,7 +3,6 @@
 One target = one platform (OS + architecture + libc).  For each
 microarchitecture variant of that target the builder produces
 
-    .build/<target>/<variant>/libtls-<variant>.a       static archive
     .build/<target>/<variant>/libtls-<variant>.<ext>   the shared object
 
 and a ``manifest.json`` describing what the dispatcher may load.  The wheel
@@ -21,6 +20,7 @@ vector width once per target.
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import shutil
@@ -63,7 +63,6 @@ class BuildError(RuntimeError):
 class VariantArtifacts:
     target: str
     variant: V.Variant
-    static_lib: Path
     shared_lib: Path
     scaling: str  # "measured" | "borrowed:<variant>" | "generic"
     depth: str  # "measured" | "borrowed:<variant>" | "default"
@@ -151,6 +150,25 @@ def _run_quietly(cmd, cwd=None, env=None):
     return result
 
 
+def _run_parallel(jobs: list[tuple[list[str], dict | None]]) -> None:
+    """Run independent compiler/linker commands concurrently across CPU cores."""
+    if not jobs:
+        return
+    if len(jobs) == 1:
+        _run_quietly(jobs[0][0], env=jobs[0][1])
+        return
+    workers = min(len(jobs), os.cpu_count() or 4)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_run_quietly, cmd, env=env) for cmd, env in jobs]
+        for future in concurrent.futures.as_completed(futures):
+            try:
+                future.result()
+            except Exception:
+                for pending in futures:
+                    pending.cancel()
+                raise
+
+
 # ---------------------------------------------------------------------------
 # Generated inputs: scaling.h and nanofft_depth_table.h
 # ---------------------------------------------------------------------------
@@ -184,26 +202,32 @@ def _measure_inputs(tc, variant, workdir: Path, *, note: str) -> tuple[Path, Pat
     # Objects for the depth tuner: untuned nanofft (bench_fuse measures
     # execute_raw directly, so it must not itself be built against a table).
     untuned_nanofft = {}
+    tuner_jobs: list[tuple[list[str], dict | None]] = []
     for define, tag in PRECISIONS:
         obj = workdir / f"nanofft-untuned-{tag}.o"
-        _run_quietly(
-            env=tc.env,
-            cmd=compile_command(
-                tc,
-                src=SRC / "nanofft.c",
-                obj=obj,
-                variant=variant,
-                define=define,
-                include_dirs=[INCLUDE],
-                dd=(define == "DOUBLE_DOUBLE"),
-            ),
+        tuner_jobs.append(
+            (
+                compile_command(
+                    tc,
+                    src=SRC / "nanofft.c",
+                    obj=obj,
+                    variant=variant,
+                    define=define,
+                    include_dirs=[INCLUDE],
+                    dd=(define == "DOUBLE_DOUBLE"),
+                ),
+                tc.env,
+            )
         )
         untuned_nanofft[tag] = obj
     tuning_obj = workdir / "tuning.o"
-    _run_quietly(
-        compile_command(tc, src=SRC / "tuning.c", obj=tuning_obj, variant=variant, define="", include_dirs=[INCLUDE], dd=False),
-        env=tc.env,
+    tuner_jobs.append(
+        (
+            compile_command(tc, src=SRC / "tuning.c", obj=tuning_obj, variant=variant, define="", include_dirs=[INCLUDE], dd=False),
+            tc.env,
+        )
     )
+    _run_parallel(tuner_jobs)
 
     tuner = workdir / "bench_fuse"
     tuner_src = ROOT / "tests" / "bench_fuse.c"
@@ -233,25 +257,32 @@ def _measure_inputs(tc, variant, workdir: Path, *, note: str) -> tuple[Path, Pat
     # Recompile nanofft (plus nufft1) with the tuned depth table baked in so
     # scaling.h calibrates the same schedules the final variant objects run.
     objs = {}
+    tuned_jobs: list[tuple[list[str], dict | None]] = []
     for src_name in ("nanofft", "nufft1"):
         for define, tag in PRECISIONS:
             obj = workdir / f"{src_name}-{tag}.o"
-            _run_quietly(
-                env=tc.env,
-                cmd=compile_command(
-                    tc,
-                    src=SRC / f"{src_name}.c",
-                    obj=obj,
-                    variant=variant,
-                    define=define,
-                    include_dirs=[INCLUDE, scaling_dir],
-                    dd=(define == "DOUBLE_DOUBLE"),
-                    depth_include=workdir,
-                ),
+            tuned_jobs.append(
+                (
+                    compile_command(
+                        tc,
+                        src=SRC / f"{src_name}.c",
+                        obj=obj,
+                        variant=variant,
+                        define=define,
+                        include_dirs=[INCLUDE, scaling_dir],
+                        dd=(define == "DOUBLE_DOUBLE"),
+                        depth_include=workdir,
+                    ),
+                    tc.env,
+                )
             )
             objs[(src_name, tag)] = obj
+    _run_parallel(tuned_jobs)
 
-    # scaling.h: the generator appends one precision's constants per run.
+    # scaling.h: link the 4 precision generators in parallel, then run each one
+    # sequentially so timing measurements do not contend for CPU cores.
+    scaling_bins: list[Path] = []
+    scaling_link_jobs: list[tuple[list[str], dict | None]] = []
     for define, tag in PRECISIONS:
         gen = workdir / f"scaling-{tag}"
         cmd = [
@@ -270,10 +301,14 @@ def _measure_inputs(tc, variant, workdir: Path, *, note: str) -> tuple[Path, Pat
             cmd.append("--sysroot=" + tc.sysroot)
         cmd += ["-L" + d for d in tc.lib_dirs]
         cmd += [str(SRC / "scaling.c"), str(objs[("nanofft", tag)]), str(objs[("nufft1", tag)]), str(tuning_obj), "-o", str(gen), "-lm"]
-        _run_quietly(cmd)
-        env = dict(os.environ)
-        env.update(tc.env)
-        subprocess.run([str(gen)], cwd=scaling_dir, check=True, stdout=subprocess.DEVNULL, env=env)
+        scaling_link_jobs.append((cmd, None))
+        scaling_bins.append(gen)
+    _run_parallel(scaling_link_jobs)
+
+    run_env = dict(os.environ)
+    run_env.update(tc.env)
+    for gen in scaling_bins:
+        subprocess.run([str(gen)], cwd=scaling_dir, check=True, stdout=subprocess.DEVNULL, env=run_env)
 
     return header, table
 
@@ -356,9 +391,11 @@ def _host_supports(variant: V.Variant) -> bool:
         with open("/proc/cpuinfo", "r", encoding="utf-8", errors="ignore") as handle:
             for line in handle:
                 key, sep, value = line.partition(":")
-                if sep and key.strip().lower() == "flags":
+                if sep and key.strip().lower() in ("flags", "features"):
                     flags.update(value.split())
                     break
+        if "abm" in flags:
+            flags.add("lzcnt")
         for group in variant.requires:
             if not any(alt in flags for alt in group):
                 ok = False
@@ -372,10 +409,9 @@ def _host_supports(variant: V.Variant) -> bool:
 # ---------------------------------------------------------------------------
 # One variant
 # ---------------------------------------------------------------------------
-def build_variant(target, variant, tc: T.Toolchain, *, run: bool, reference: tuple[Path, Path, str] | None) -> VariantArtifacts:
+def _prepare_variant_inputs(target, variant, tc: T.Toolchain, *, run: bool, reference: tuple[Path, Path, str] | None) -> tuple[Path, Path, str, str]:
     work = BUILD / target.name / variant.name
     work.mkdir(parents=True, exist_ok=True)
-
     gen_dir = work / "generated"
     gen_dir.mkdir(exist_ok=True)
     scaling_path = gen_dir / "scaling.h"
@@ -396,66 +432,70 @@ def build_variant(target, variant, tc: T.Toolchain, *, run: bool, reference: tup
         _empty_depth_table(table_path, "%s %s" % (target.name, variant.name))
         scaling_state = "generic"
         depth_state = "default"
+    return work, gen_dir, scaling_state, depth_state
 
-    # Both generated headers are picked up through -I<gen_dir>.
+
+def _variant_compile_jobs(variant: V.Variant, tc: T.Toolchain, *, work: Path, gen_dir: Path) -> tuple[list[tuple[list[str], dict | None]], list[Path]]:
     depth_dir = gen_dir
     include_dirs = [INCLUDE, gen_dir]
-
-    objs = []
+    jobs: list[tuple[list[str], dict | None]] = []
+    objs: list[Path] = []
     for src_name in PRECISION_SOURCES:
         for define, tag in PRECISIONS:
             if src_name == "utils" and define == "HALF":
                 continue
             obj = work / f"{src_name}-{tag}.o"
-            _run_quietly(
-                env=tc.env,
-                cmd=compile_command(
-                    tc,
-                    src=SRC / f"{src_name}.c",
-                    obj=obj,
-                    variant=variant,
-                    define=define,
-                    include_dirs=include_dirs,
-                    dd=(define == "DOUBLE_DOUBLE"),
-                    depth_include=depth_dir,
-                ),
+            jobs.append(
+                (
+                    compile_command(
+                        tc,
+                        src=SRC / f"{src_name}.c",
+                        obj=obj,
+                        variant=variant,
+                        define=define,
+                        include_dirs=include_dirs,
+                        dd=(define == "DOUBLE_DOUBLE"),
+                        depth_include=depth_dir,
+                    ),
+                    tc.env,
+                )
             )
             objs.append(obj)
-    tuning_obj = work / "tuning.o"
-    _run_quietly(
-        compile_command(tc, src=SRC / "tuning.c", obj=tuning_obj, variant=variant, define="", include_dirs=include_dirs, dd=False, depth_include=depth_dir),
-        env=tc.env,
-    )
-    objs.append(tuning_obj)
-    probe_obj = work / "probe_arm64.o"
-    _run_quietly(
-        compile_command(tc, src=SRC / "probe_arm64.c", obj=probe_obj, variant=variant, define="", include_dirs=include_dirs, dd=False, depth_include=depth_dir),
-        env=tc.env,
-    )
-    objs.append(probe_obj)
-    cpu_obj = work / "cpu_features.o"
-    _run_quietly(
-        compile_command(tc, src=SRC / "cpu_features.c", obj=cpu_obj, variant=variant, define="", include_dirs=include_dirs, dd=False, depth_include=depth_dir),
-        env=tc.env,
-    )
-    objs.append(cpu_obj)
+    for src_name in ("tuning", "probe_arm64", "cpu_features"):
+        obj = work / f"{src_name}.o"
+        jobs.append(
+            (
+                compile_command(
+                    tc, src=SRC / f"{src_name}.c", obj=obj, variant=variant, define="", include_dirs=include_dirs, dd=False, depth_include=depth_dir
+                ),
+                tc.env,
+            )
+        )
+        objs.append(obj)
+    return jobs, objs
 
-    static_lib = work / f"{variant.library_stem}.a"
-    _run_quietly([*tc.ar, "rcs", str(static_lib), *[str(o) for o in objs]], env=tc.env)
 
+def _variant_link_job(target, variant: V.Variant, tc: T.Toolchain, *, work: Path, objs: list[Path]) -> tuple[tuple[list[str], dict | None], Path]:
     musl_tmp = None
     if tc.musl_soname:
         musl_tmp = work / "musl-link"
         musl_tmp.mkdir(exist_ok=True)
         shutil.copyfile(Path(tc.musl_libdir) / "libc.so", musl_tmp / tc.musl_soname)
     out = work / f"{variant.library_stem}{target.extension}"
-    _run_quietly(link_command(tc, objs=objs, out=out, variant=variant, musl_tmp=musl_tmp), env=tc.env)
+    return (link_command(tc, objs=objs, out=out, variant=variant, musl_tmp=musl_tmp), tc.env), out
+
+
+def build_variant(target, variant, tc: T.Toolchain, *, run: bool, reference: tuple[Path, Path, str] | None) -> VariantArtifacts:
+    work, gen_dir, scaling_state, depth_state = _prepare_variant_inputs(target, variant, tc, run=run, reference=reference)
+    compile_jobs, objs = _variant_compile_jobs(variant, tc, work=work, gen_dir=gen_dir)
+    _run_parallel(compile_jobs)
+    link_job, out = _variant_link_job(target, variant, tc, work=work, objs=objs)
+    _run_quietly(link_job[0], env=link_job[1])
     _quiet_strip(out, target)
 
     return VariantArtifacts(
         target=target.name,
         variant=variant,
-        static_lib=static_lib,
         shared_lib=out,
         scaling=scaling_state,
         depth=depth_state,
@@ -493,11 +533,18 @@ VULKAN_SOURCES = (
 )
 
 
+_VULKAN_CODEGEN_DONE = False
+
+
 def _ensure_vulkan_codegen() -> Path:
-    """Generate architecture-independent PSWF tables and SPIR-V C bundle once."""
+    """Generate architecture-independent PSWF tables and SPIR-V C bundle once per run."""
+    global _VULKAN_CODEGEN_DONE
+    if _VULKAN_CODEGEN_DONE:
+        return VULKAN_GEN
     VULKAN_GEN.mkdir(parents=True, exist_ok=True)
     _run_quietly([sys.executable, str(VULKAN_DIR / "codegen" / "pswf_tables.py")])
     _run_quietly([sys.executable, str(VULKAN_DIR / "codegen" / "compile_shaders.py"), "--out-dir", str(VULKAN_GEN)])
+    _VULKAN_CODEGEN_DONE = True
     return VULKAN_GEN
 
 
@@ -578,12 +625,9 @@ def _vulkan_link_cmd(tc: T.Toolchain, target, *, objs: list[Path], out: Path, mu
     return cmd
 
 
-def build_vulkan_offload(target, tc: T.Toolchain) -> Path:
-    """Compile and stage ``tls_vulkan.<ext>`` (+ sliced ``libMoltenVK.dylib`` on macOS)."""
-    print("[vulkan] %s (%s)" % (target.name, tc.name), flush=True)
-    gen_dir = _ensure_vulkan_codegen()
-    vk_inc = T.vulkan_include_dir()
-
+def _vulkan_jobs(
+    target, tc: T.Toolchain, *, gen_dir: Path, vk_inc: Path
+) -> tuple[list[tuple[list[str], dict | None]], tuple[list[str], dict | None], Path, Path]:
     work = BUILD / target.name / "vulkan-obj"
     work.mkdir(parents=True, exist_ok=True)
     staging = BUILD / target.name / "_vulkan"
@@ -591,14 +635,15 @@ def build_vulkan_offload(target, tc: T.Toolchain) -> Path:
         shutil.rmtree(staging)
     staging.mkdir(parents=True)
 
+    compile_jobs: list[tuple[list[str], dict | None]] = []
     objs: list[Path] = []
     for rel in VULKAN_SOURCES:
         obj = work / (rel.replace("/", "_") + ".o")
-        _run_quietly(_vulkan_compile_cmd(tc, target, src=VULKAN_DIR / rel, obj=obj, vk_inc=vk_inc, gen_dir=gen_dir, compact=False), env=tc.env)
+        compile_jobs.append((_vulkan_compile_cmd(tc, target, src=VULKAN_DIR / rel, obj=obj, vk_inc=vk_inc, gen_dir=gen_dir, compact=False), tc.env))
         objs.append(obj)
 
     spv_obj = work / "shaders_spv.o"
-    _run_quietly(_vulkan_compile_cmd(tc, target, src=gen_dir / "shaders_spv.c", obj=spv_obj, vk_inc=vk_inc, gen_dir=gen_dir, compact=True), env=tc.env)
+    compile_jobs.append((_vulkan_compile_cmd(tc, target, src=gen_dir / "shaders_spv.c", obj=spv_obj, vk_inc=vk_inc, gen_dir=gen_dir, compact=True), tc.env))
     objs.append(spv_obj)
 
     musl_tmp = None
@@ -608,58 +653,36 @@ def build_vulkan_offload(target, tc: T.Toolchain) -> Path:
         shutil.copyfile(Path(tc.musl_libdir) / "libc.so", musl_tmp / tc.musl_soname)
 
     out = staging / f"tls_vulkan{target.extension}"
-    _run_quietly(_vulkan_link_cmd(tc, target, objs=objs, out=out, musl_tmp=musl_tmp), env=tc.env)
-    _quiet_strip(out, target)
+    return compile_jobs, (_vulkan_link_cmd(tc, target, objs=objs, out=out, musl_tmp=musl_tmp), tc.env), out, staging
 
+
+def _finalize_vulkan_offload(target, staging: Path, out: Path) -> Path:
+    _quiet_strip(out, target)
     if target.os == "macos":
         mvk_dylib, mvk_license = T.moltenvk_dylib(target.arch)
         shutil.copyfile(mvk_dylib, staging / "libMoltenVK.dylib")
         if mvk_license is not None:
             shutil.copyfile(mvk_license, staging / "LICENSE.MoltenVK")
-
     print("[vulkan] %s (%.1f KiB)" % (out, out.stat().st_size / 1024.0), flush=True)
     return out
 
 
+def build_vulkan_offload(target, tc: T.Toolchain) -> Path:
+    """Compile and stage ``tls_vulkan.<ext>`` (+ sliced ``libMoltenVK.dylib`` on macOS)."""
+    print("[vulkan] %s (%s)" % (target.name, tc.name), flush=True)
+    gen_dir = _ensure_vulkan_codegen()
+    vk_inc = T.vulkan_include_dir()
+    compile_jobs, link_job, out, staging = _vulkan_jobs(target, tc, gen_dir=gen_dir, vk_inc=vk_inc)
+    _run_parallel(compile_jobs)
+    _run_quietly(link_job[0], env=link_job[1])
+    return _finalize_vulkan_offload(target, staging, out)
+
+
 # ---------------------------------------------------------------------------
-# One target
+# Targets
 # ---------------------------------------------------------------------------
 def build_target(name: str, *, only=None, keep_going=False, with_vulkan: bool = True) -> tuple[list[VariantArtifacts], Path]:
-    target = V.TARGETS[name]
-    tc = T.for_target(target)
-    print("\n=== %s (%s) ===" % (name, tc.name), flush=True)
-
-    selected = [v for v in target.variants if only is None or v.name in only]
-    if not selected:
-        raise BuildError("no variants selected for %s" % name)
-
-    artifacts: list[VariantArtifacts] = []
-    for variant in selected:
-        # Measure only the canonical variant of each vector width; the rest of
-        # that width borrows its calibration (both the cost model and the depth
-        # table are functions of the vector width).
-        arch_key = "x86_64" if target.arch == "x86_64" else "aarch64"
-        already_measured = _cached(arch_key, V.vector_bytes(variant)) is not None
-        runnable = tc.can_run and _host_supports(variant) and target.os == "linux" and _is_canonical(variant) and not already_measured
-        reference = None
-        if not runnable:
-            reference = _reference_inputs(V.vector_bytes(variant), "%s %s" % (target.name, variant.name))
-            if reference is None:
-                # Last resort: a sibling of this target that could be measured.
-                sibling = next((a for a in artifacts if V.vector_bytes(a.variant) == V.vector_bytes(variant) and a.depth == "measured"), None)
-                if sibling is not None:
-                    reference = (
-                        BUILD / name / sibling.variant.name / "generated" / "scaling.h",
-                        BUILD / name / sibling.variant.name / "generated" / "nanofft_depth_table.h",
-                        sibling.variant.name,
-                    )
-        print("[build] %s/%s%s" % (target.name, variant.name, "" if runnable else "  (borrowed calibration)"), flush=True)
-        artifacts.append(build_variant(target, variant, tc, run=runnable, reference=reference))
-
-    manifest = write_manifest(target, artifacts)
-    if with_vulkan:
-        build_vulkan_offload(target, tc)
-    return artifacts, manifest
+    return build_targets([name], only=only, with_vulkan=with_vulkan)[0]
 
 
 def write_manifest(target, artifacts: list[VariantArtifacts]) -> Path:
@@ -698,10 +721,73 @@ def write_manifest(target, artifacts: list[VariantArtifacts]) -> Path:
     return path
 
 
-def build_targets(names, *, only=None) -> list[tuple[list[VariantArtifacts], Path]]:
-    out = []
+def build_targets(names, *, only=None, with_vulkan: bool = True) -> list[tuple[list[VariantArtifacts], Path]]:
+    compile_jobs: list[tuple[list[str], dict | None]] = []
+    link_jobs: list[tuple[list[str], dict | None]] = []
+    target_plans: list[tuple[V.Target, T.Toolchain, list[VariantArtifacts], tuple[Path, Path] | None]] = []
+
+    gen_dir_vk = _ensure_vulkan_codegen() if with_vulkan else None
+    vk_inc = T.vulkan_include_dir() if with_vulkan else None
+
+    # Phase 1: resolve toolchains and run any missing timing calibration
+    # sequentially so benchmark measurements are undisturbed.
     for name in names:
-        out.append(build_target(name, only=only))
+        target = V.TARGETS[name]
+        tc = T.for_target(target)
+        print("\n=== %s (%s) ===" % (name, tc.name), flush=True)
+
+        selected = [v for v in target.variants if only is None or v.name in only]
+        if not selected:
+            raise BuildError("no variants selected for %s" % name)
+
+        artifacts: list[VariantArtifacts] = []
+        for variant in selected:
+            arch_key = "x86_64" if target.arch == "x86_64" else "aarch64"
+            already_measured = _cached(arch_key, V.vector_bytes(variant)) is not None
+            runnable = tc.can_run and _host_supports(variant) and target.os == "linux" and _is_canonical(variant) and not already_measured
+            reference = None
+            if not runnable:
+                reference = _reference_inputs(V.vector_bytes(variant), "%s %s" % (target.name, variant.name))
+                if reference is None:
+                    sibling = next((a for a in artifacts if V.vector_bytes(a.variant) == V.vector_bytes(variant) and a.depth == "measured"), None)
+                    if sibling is not None:
+                        reference = (
+                            BUILD / name / sibling.variant.name / "generated" / "scaling.h",
+                            BUILD / name / sibling.variant.name / "generated" / "nanofft_depth_table.h",
+                            sibling.variant.name,
+                        )
+            print("[build] %s/%s%s" % (target.name, variant.name, "" if runnable else "  (borrowed calibration)"), flush=True)
+            work, gen_dir, scaling_state, depth_state = _prepare_variant_inputs(target, variant, tc, run=runnable, reference=reference)
+            v_compile, objs = _variant_compile_jobs(variant, tc, work=work, gen_dir=gen_dir)
+            compile_jobs.extend(v_compile)
+            v_link, out = _variant_link_job(target, variant, tc, work=work, objs=objs)
+            link_jobs.append(v_link)
+            artifacts.append(VariantArtifacts(target=target.name, variant=variant, shared_lib=out, scaling=scaling_state, depth=depth_state))
+
+        vk_info = None
+        if with_vulkan:
+            assert gen_dir_vk is not None and vk_inc is not None
+            vk_compile, vk_link, vk_out, vk_staging = _vulkan_jobs(target, tc, gen_dir=gen_dir_vk, vk_inc=vk_inc)
+            compile_jobs.extend(vk_compile)
+            link_jobs.append(vk_link)
+            vk_info = (vk_staging, vk_out)
+
+        target_plans.append((target, tc, artifacts, vk_info))
+
+    # Phase 2 & 3: compile and link across all targets, variants, and Vulkan
+    # offload objects in parallel.
+    _run_parallel(compile_jobs)
+    _run_parallel(link_jobs)
+
+    out: list[tuple[list[VariantArtifacts], Path]] = []
+    for target, tc, artifacts, vk_info in target_plans:
+        for art in artifacts:
+            _quiet_strip(art.shared_lib, target)
+        manifest = write_manifest(target, artifacts)
+        if vk_info is not None:
+            vk_staging, vk_out = vk_info
+            _finalize_vulkan_offload(target, vk_staging, vk_out)
+        out.append((artifacts, manifest))
     return out
 
 
@@ -736,8 +822,8 @@ def main(argv=None):
     if not names:
         parser.error("give --target, --all or --list")
 
-    for name in names:
-        artifacts, manifest = build_target(name, only=args.variants, with_vulkan=not args.no_vulkan)
+    results = build_targets(names, only=args.variants, with_vulkan=not args.no_vulkan)
+    for name, (artifacts, manifest) in zip(names, results):
         print("[done] %s: %d libraries -> %s" % (name, len(artifacts), manifest))
     return 0
 

@@ -20,6 +20,7 @@ just on the one that built it.
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import hashlib
 import os
 import platform
@@ -76,6 +77,23 @@ def _run(cmd) -> None:
         raise BuildError("command failed: %s" % " ".join(str(part) for part in cmd))
 
 
+def _run_parallel(cmds) -> None:
+    if len(cmds) <= 1:
+        for cmd in cmds:
+            _run(cmd)
+        return
+    workers = min(len(cmds), os.cpu_count() or 4)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_run, cmd) for cmd in cmds]
+        for future in concurrent.futures.as_completed(futures):
+            try:
+                future.result()
+            except Exception:
+                for pending in futures:
+                    pending.cancel()
+                raise
+
+
 def compile_library(build_dir: Path) -> Path:
     """Compile and link the baseline library; return the shared object."""
     include = HERE / "include"
@@ -87,24 +105,27 @@ def compile_library(build_dir: Path) -> Path:
 
     flags = [*CFLAGS, "-I" + str(include), "-I" + str(generated)]
     objects = []
+    compile_cmds = []
+    cc = _cc()
     for name, define, extra in PRECISIONS:
         for source in SCALAR_SOURCES:
             if source == "utils" and define == "HALF":
                 continue
             obj = build_dir / ("%s_%s.o" % (name, source))
-            cmd = [_cc(), *flags, *extra]
+            cmd = [cc, *flags, *extra]
             if define:
                 cmd.append("-D" + define)
             cmd += ["-c", str(HERE / "src" / (source + ".c")), "-o", str(obj)]
-            _run(cmd)
+            compile_cmds.append(cmd)
             objects.append(obj)
     for source in SHARED_SOURCES:
         obj = build_dir / (source + ".o")
-        _run([_cc(), *flags, "-c", str(HERE / "src" / (source + ".c")), "-o", str(obj)])
+        compile_cmds.append([cc, *flags, "-c", str(HERE / "src" / (source + ".c")), "-o", str(obj)])
         objects.append(obj)
+    _run_parallel(compile_cmds)
 
     library = build_dir / "tls.so"
-    link = [_cc(), *flags, "-shared", "-o", str(library), *objects, "-lm"]
+    link = [cc, *flags, "-shared", "-o", str(library), *objects, "-lm"]
     if platform.system() == "Darwin":
         link += ["-Wl,-install_name,@loader_path/" + library.name, "-Wl,-S", "-Wl,-x"]
     _run(link)
@@ -184,13 +205,16 @@ def compile_vulkan_library(build_dir: Path) -> Path:
         base_flags.append("-D_GNU_SOURCE")
 
     objects = []
+    compile_cmds = []
+    cc = _cc()
     for rel in VULKAN_SOURCES:
         obj = obj_dir / (rel.replace("/", "_") + ".o")
-        _run([_cc(), "-O3", *base_flags, "-c", str(vk_dir / rel), "-o", str(obj)])
+        compile_cmds.append([cc, "-O3", *base_flags, "-c", str(vk_dir / rel), "-o", str(obj)])
         objects.append(obj)
     spv_obj = obj_dir / "shaders_spv.o"
-    _run([_cc(), "-Os", "-fno-asynchronous-unwind-tables", *base_flags, "-c", str(gen_dir / "shaders_spv.c"), "-o", str(spv_obj)])
+    compile_cmds.append([cc, "-Os", "-fno-asynchronous-unwind-tables", *base_flags, "-c", str(gen_dir / "shaders_spv.c"), "-o", str(spv_obj)])
     objects.append(spv_obj)
+    _run_parallel(compile_cmds)
 
     library = build_dir / "tls_vulkan.so"
     link = [_cc(), "-shared", "-o", str(library), *objects]

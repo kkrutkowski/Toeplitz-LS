@@ -171,7 +171,9 @@ endif
 # machine (see dispatch/README.md).
 WHEEL_TARGETS ?= linux-x86_64-glibc linux-x86_64-musl linux-aarch64-glibc linux-aarch64-musl win-amd64 win-arm64 macos-x86_64 macos-arm64
 
-wheels: $(addprefix wheel-,$(WHEEL_TARGETS))
+wheels: $(if $(filter macos-%,$(WHEEL_TARGETS)),moltenvk)
+	python3 -m dispatch.build $(addprefix --target ,$(WHEEL_TARGETS))
+	python3 -m dispatch.wheel $(addprefix --target ,$(WHEEL_TARGETS))
 
 moltenvk:
 	python3 -m dispatch.toolchains --fetch-moltenvk
