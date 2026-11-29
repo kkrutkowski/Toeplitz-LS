@@ -5,6 +5,7 @@ Reference implementation of the multiharmonic least-squares periodogram
 
 [![PyPI version](https://img.shields.io/pypi/v/toeplitz-ls.svg)](https://pypi.org/project/toeplitz-ls/)
 [![arXiv](https://img.shields.io/badge/arXiv-2611.20300-b31b1b.svg)](https://arxiv.org/abs/2611.20300)
+[![DOI](https://zenodo.org/badge/github/1223510387.svg)](https://doi.org/10.5281/zenodo.24664203)
 
 ## Installation
 
