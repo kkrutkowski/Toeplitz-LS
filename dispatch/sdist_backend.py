@@ -365,7 +365,9 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser(description="Compile Toeplitz-LS from source distribution.")
-    parser.add_argument("--with-vulkan", action="store_true", help="also generate shaders and compile tls_vulkan.so (requires C23 + glslc + Vulkan headers)")
+    parser.add_argument(
+        "--with-vulkan", action="store_true", help="also generate shaders and compile tls_vulkan.so (requires C23 + glslc + spirv-tools + Vulkan headers)"
+    )
     args = parser.parse_args()
     print("compiling %s for %s" % (PACKAGE, platform_tag()))
     print(compile_library(HERE / ".tls-build"))

@@ -18,10 +18,12 @@ Fallbacks, in order:
 
 from __future__ import annotations
 
+import _ctypes
 import ctypes
 import json
 import os
 import platform
+import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -52,11 +54,30 @@ def _read_proc_cpuinfo_flags():
     return flags
 
 
+def _close_cdll(lib):
+    """Release a temporary probe handle so baseline libraries do not accumulate."""
+    if lib is None:
+        return
+    handle = getattr(lib, "_handle", None)
+    if not handle:
+        return
+    try:
+        if sys.platform == "win32":
+            _ctypes.FreeLibrary(handle)
+        else:
+            _ctypes.dlclose(handle)
+    except Exception:
+        pass
+
+
 def _prctl_sve_vector_length():
     """SVE vector length in bytes via prctl(PR_SVE_GET_VL), or 0."""
     try:
         libc = ctypes.CDLL(None, use_errno=True)
-        rc = libc.prctl(51, 0, 0, 0, 0)  # PR_SVE_GET_VL
+        prctl = libc.prctl
+        prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+        prctl.restype = ctypes.c_int
+        rc = prctl(51, 0, 0, 0, 0)  # PR_SVE_GET_VL
     except (OSError, AttributeError):
         return 0
     if rc <= 0:
@@ -100,6 +121,7 @@ def _macos_sysctl(name):
             ctypes.c_void_p,
             ctypes.c_size_t,
         ]
+        libc.sysctlbyname.restype = ctypes.c_int
         size = ctypes.c_size_t(0)
         if libc.sysctlbyname(name.encode(), None, ctypes.byref(size), None, 0) != 0 or size.value == 0:
             return ""
@@ -198,6 +220,7 @@ def _probe_features(manifest):
     if not variants:
         return set()
     baseline = variants[manifest.get("baseline", 0)]
+    probe_lib = None
     try:
         probe_lib = ctypes.CDLL(str(LIB_DIR / baseline["file"]))
         probe = probe_lib.tls_cpu_features
@@ -206,6 +229,8 @@ def _probe_features(manifest):
         mask = int(probe())
     except (OSError, AttributeError):
         return set()
+    finally:
+        _close_cdll(probe_lib)
     return {name for bit, name in enumerate(_FEATURE_BITS) if mask >> bit & 1}
 
 
@@ -251,6 +276,7 @@ def _complete_sve_length(manifest, features):
     baseline = variants[manifest.get("baseline", 0)] if variants else None
     if baseline is None:
         return
+    probe_lib = None
     try:
         probe_lib = ctypes.CDLL(str(LIB_DIR / baseline["file"]))
         probe = probe_lib.tls_probe_sve_vector_length
@@ -259,6 +285,8 @@ def _complete_sve_length(manifest, features):
         length = int(probe())
     except (OSError, AttributeError):
         return
+    finally:
+        _close_cdll(probe_lib)
     if length > 0:
         features.add("sve_vl:%d" % length)
 

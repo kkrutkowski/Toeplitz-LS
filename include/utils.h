@@ -43,12 +43,12 @@ TLS_API int tls_twiddle_ladder_levels(int N, int block);
 TLS_API int tls_twiddle_ladder_carry_level(size_t next_block, int levels);
 TLS_API double tls_twiddle_ladder_advance(int block, int level);
 
-TLS_API int tlsf_get_peaks(const float *freq, const float *power, const float *cond, int n, int max_peaks, float threshold, float *out_freq, float *out_power,
-                           float *out_cond, int *out_count);
-TLS_API int tls_get_peaks(const double *freq, const double *power, const double *cond, int n, int max_peaks, double threshold, double *out_freq,
-                          double *out_power, double *out_cond, int *out_count);
-TLS_API int tlsdd_get_peaks(const dd_t *freq, const dd_t *power, const dd_t *cond, int n, int max_peaks, dd_t threshold, dd_t *out_freq, dd_t *out_power,
-                            dd_t *out_cond, int *out_count);
+TLS_PY_API int tlsf_get_peaks(const float *freq, const float *power, const float *cond, int n, int max_peaks, float threshold, float *out_freq,
+                              float *out_power, float *out_cond, int *out_count);
+TLS_PY_API int tls_get_peaks(const double *freq, const double *power, const double *cond, int n, int max_peaks, double threshold, double *out_freq,
+                             double *out_power, double *out_cond, int *out_count);
+TLS_PY_API int tlsdd_get_peaks(const dd_t *freq, const dd_t *power, const dd_t *cond, int n, int max_peaks, dd_t threshold, dd_t *out_freq, dd_t *out_power,
+                               dd_t *out_cond, int *out_count);
 
 #ifdef __cplusplus
 }

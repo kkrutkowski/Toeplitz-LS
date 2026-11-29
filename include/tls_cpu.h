@@ -22,7 +22,7 @@ extern "C" {
  * The function lives in the baseline library, so the dispatcher can ask the
  * already-loaded, always-safe library before choosing anything wider.
  */
-TLS_API unsigned long tls_probe_sve_vector_length(void);
+TLS_PY_API unsigned long tls_probe_sve_vector_length(void);
 
 /*
  * What this CPU can actually execute, as a bitmask.  Filled in by the library
@@ -62,7 +62,7 @@ TLS_API unsigned long tls_probe_sve_vector_length(void);
 #define TLS_CPU_AVX512FP16 (1ull << 25)
 #define TLS_CPU_FP16 (1ull << 26)
 
-TLS_API unsigned long long tls_cpu_features(void);
+TLS_PY_API unsigned long long tls_cpu_features(void);
 
 #ifdef __cplusplus
 }

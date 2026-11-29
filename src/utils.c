@@ -39,7 +39,20 @@
 // --------------------------------------------------------------------------
 #if !defined(DOUBLE) && !defined(DOUBLE_DOUBLE)
 
-static inline int bitceil(double x) { return x <= 1.0 ? 1 : 1 << (1 + (int)(log2(x))); }
+static inline int bitceil(double x) {
+    if (x <= 1.0) return 1;
+    if (x >= (double)(1u << 30)) return 1 << 30;
+    uint64_t v = (uint64_t)ceil(x);
+    if (v <= 1u) return 1;
+    v--;
+    v |= v >> 1;
+    v |= v >> 2;
+    v |= v >> 4;
+    v |= v >> 8;
+    v |= v >> 16;
+    v |= v >> 32;
+    return (int)(v + 1u);
+}
 
 double tls_approximate_cost(int N, int M, int block, int degree, double alpha, double beta, double gamma, int backend) {
     int block_eff = block;

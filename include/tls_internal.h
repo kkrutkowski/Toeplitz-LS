@@ -55,31 +55,30 @@ enum {
     export_attr void prefix##_nufft_lra_execute_breadth(const lra_plan_type *plan, const input_type *x, const type *val, double f0, int block, int block_base, \
                                                         int freq_factor, bvec_type *out_real, bvec_type *out_imag);
 
-TLS_INTERNAL_PSWF_DECL(TLS_API, tlsf, float, double, VECF, tlsf_nufft_pswf_plan, tlsf_nufft_lra_plan)
-TLS_INTERNAL_PSWF_DECL(TLS_API, tls, double, double, VEC, tls_nufft_pswf_plan, tls_nufft_lra_plan)
-TLS_INTERNAL_PSWF_DECL(TLS_API, tlsdd, dd_t, dd_t, VECDD, tlsdd_nufft_pswf_plan, tlsdd_nufft_lra_plan)
-TLS_INTERNAL_PSWF_DECL(TLS_API, tlsh, tls_f16_t, double, VECH, tlsh_nufft_pswf_plan, tlsh_nufft_lra_plan)
+TLS_INTERNAL_PSWF_DECL(, tlsf, float, double, VECF, tlsf_nufft_pswf_plan, tlsf_nufft_lra_plan)
+TLS_INTERNAL_PSWF_DECL(, tls, double, double, VEC, tls_nufft_pswf_plan, tls_nufft_lra_plan)
+TLS_INTERNAL_PSWF_DECL(, tlsdd, dd_t, dd_t, VECDD, tlsdd_nufft_pswf_plan, tlsdd_nufft_lra_plan)
+TLS_INTERNAL_PSWF_DECL(, tlsh, tls_f16_t, double, VECH, tlsh_nufft_pswf_plan, tlsh_nufft_lra_plan)
 #ifdef HALF_NATIVE_EMBED
 TLS_INTERNAL_PSWF_DECL(, tlsh_nat, tls_f16_t, double, VECH, tlsh_nat_nufft_pswf_plan, tlsh_nat_nufft_lra_plan)
 #endif
 
 #undef TLS_INTERNAL_PSWF_DECL
 
-TLS_API int tlsf_nufft_pswf_bench_ppoly_gen(int w, const char upsamp[2], int reps);
-TLS_API int tls_nufft_pswf_bench_ppoly_gen(int w, const char upsamp[2], int reps);
-TLS_API int tlsh_nufft_pswf_bench_ppoly_gen(int w, const char upsamp[2], int reps);
+int tlsf_nufft_pswf_bench_ppoly_gen(int w, const char upsamp[2], int reps);
+int tls_nufft_pswf_bench_ppoly_gen(int w, const char upsamp[2], int reps);
+int tlsh_nufft_pswf_bench_ppoly_gen(int w, const char upsamp[2], int reps);
 #ifdef HALF_NATIVE_EMBED
 int tlsh_nat_nufft_pswf_bench_ppoly_gen(int w, const char upsamp[2], int reps);
 #endif
 
-TLS_API tlsh_nufft_pswf_plan *tlsh_nufft_pswf_initialize_geo_opts(int Mpoints, int N, int w, double df, int freq_factor, const char upsamp[2], int spread_mode,
-                                                                  int vec_mode);
-TLS_API const float *tlsh_nufft_pswf_deconv_f32(const tlsh_nufft_pswf_plan *plan);
-TLS_API const float *tlsh_nufft_pswf_slot_deconv_f32(tlsh_nufft_pswf_plan *plan);
-TLS_API void tlsh_nufft_pswf_set_output_scale(tlsh_nufft_pswf_plan *plan, double scale);
-TLS_API void tlsh_nufft_pswf_finish_slots_f32(tlsh_nufft_pswf_plan *plan, const float *compact, float *out, int count);
-TLS_API void tlsh_nufft_pswf_finish_slots_breadth_f32(tlsh_nufft_pswf_plan *plan, const float *compact, float *out, int block, int active_lanes,
-                                                      int total_remaining);
+tlsh_nufft_pswf_plan *tlsh_nufft_pswf_initialize_geo_opts(int Mpoints, int N, int w, double df, int freq_factor, const char upsamp[2], int spread_mode,
+                                                          int vec_mode);
+const float *tlsh_nufft_pswf_deconv_f32(const tlsh_nufft_pswf_plan *plan);
+const float *tlsh_nufft_pswf_slot_deconv_f32(tlsh_nufft_pswf_plan *plan);
+void tlsh_nufft_pswf_set_output_scale(tlsh_nufft_pswf_plan *plan, double scale);
+void tlsh_nufft_pswf_finish_slots_f32(tlsh_nufft_pswf_plan *plan, const float *compact, float *out, int count);
+void tlsh_nufft_pswf_finish_slots_breadth_f32(tlsh_nufft_pswf_plan *plan, const float *compact, float *out, int block, int active_lanes, int total_remaining);
 #ifdef HALF_NATIVE_EMBED
 tlsh_nat_nufft_pswf_plan *tlsh_nat_nufft_pswf_initialize_geo_opts(int Mpoints, int N, int w, double df, int freq_factor, const char upsamp[2], int spread_mode,
                                                                   int vec_mode);
@@ -103,7 +102,13 @@ int tlsh_nat_ihs_opts_d(const double *t, const double *y, const double *dy, int 
 #endif
 
 /* chi2per reports the size of the work arrays it allocated (benchmark stats). */
-TLS_API void tls_tuning_report_work_bytes(unsigned long long bytes);
+void tls_tuning_report_work_bytes(unsigned long long bytes);
+
+/* Precision-independent bit-reversal & PSWF setup shared across TUs. */
+enum { TLS_COBRAVO_IDX_LEN = (1u << 8) + (1u << 10) + (1u << 12), TLS_BCOBRA_IDX_LEN = (1u << 6) + (1u << 8) };
+extern int tls_cobravo_gather_idx[TLS_COBRAVO_IDX_LEN];
+extern uint16_t tls_bcobra_rev_idx[TLS_BCOBRA_IDX_LEN];
+int tls_pswf_build_ppoly_mono(int w, int mode43, double tol, int *out_nc, int *out_nc_fit, double panel_mono_out[36][16]);
 
 #ifdef __cplusplus
 }

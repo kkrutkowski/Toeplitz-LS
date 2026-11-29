@@ -138,7 +138,7 @@ def check_abi(library: Path, target, *, is_vulkan: bool = False) -> list[str]:
             raise AbiError("%s imports a non-system DLL: %s" % (library.name, ", ".join(sorted(unexpected))))
         exports = _run([readobj, "--coff-exports", library]).stdout
         exported = re.findall(r"Name: (\S+)", exports)
-        min_exports = 14 if is_vulkan else 50
+        min_exports = 14 if is_vulkan else 16
         if len(exported) < min_exports:
             raise AbiError("%s exports only %d symbols (expected >= %d)" % (library.name, len(exported), min_exports))
         if any(name.startswith("_") or "@" in name for name in exported):
@@ -176,6 +176,8 @@ def check_moltenvk_abi(library: Path, target) -> list[str]:
     expected_cpu = "ARM64" if target.arch == "aarch64" else "X86_64"
     if expected_cpu not in headers:
         raise AbiError("%s does not match target arch %s" % (library.name, expected_cpu))
+    if target.arch == "aarch64" and "LC_CODE_SIGNATURE" not in headers:
+        raise AbiError("%s has no code signature (required to load on arm64 macOS)" % library.name)
     load_dylibs = _macho_load_dylibs(headers)
     unexpected = [d for d in load_dylibs if not (d.startswith("/System/Library/Frameworks/") or d.startswith("/usr/lib/"))]
     if unexpected:

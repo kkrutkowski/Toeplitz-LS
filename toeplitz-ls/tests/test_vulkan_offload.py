@@ -227,7 +227,8 @@ class TestVulkanFastChi2Parity:
             p_gpu_d = tls.power(dev.id, Nf, df, f0, t, y, dy_in, backend="pswf43", nterms=nterms, normalization=normalization)
             np.testing.assert_allclose(p_gpu_d, p_cpu_d, rtol=1e-10, atol=1e-10, equal_nan=True)
         np.testing.assert_allclose(p_gpu_df, p_cpu_d, rtol=1e-8, atol=1e-8, equal_nan=True)
-        np.testing.assert_allclose(p_gpu_f, p_cpu_d, rtol=1e-4, atol=1e-4, equal_nan=True)
+        # ANOVA peaks (~4000) amplify 1e-7 FP32 R^2 diffs by 1/(1-R^2) ~ 1e-4 vs FP64 CPU reference
+        np.testing.assert_allclose(p_gpu_f, p_cpu_d, rtol=5e-4, atol=5e-4, equal_nan=True)
         if dev.has_fp16:
             p_gpu_h = tlsh.power(dev.id, Nf, df, f0, t, y, dy_in, backend="pswf43", nterms=nterms, normalization=normalization)
             valid = np.isfinite(p_gpu_h) & np.isfinite(p_cpu_d)
@@ -371,7 +372,8 @@ class TestVulkanConcurrencyAndCrossVendor:
             results = dict(ex.map(worker, curves))
 
         for idx in range(len(curves)):
-            np.testing.assert_allclose(results[idx], ref[idx], rtol=1e-5, atol=1e-6, equal_nan=True)
+            # GPU FP32 atomicAdd spreading order can shift ill-conditioned boundary bins (cond ~ 3e5) by ~1e-4
+            np.testing.assert_allclose(results[idx], ref[idx], rtol=1e-3, atol=5e-4, equal_nan=True)
 
     def test_all_detected_vulkan_devices_parity(self):
         """Verify FastChi2 and IHS parity across every detected Vulkan device (NVIDIA, AMD RADV, llvmpipe, ...)."""
@@ -441,3 +443,43 @@ class TestVulkanConcurrencyAndCrossVendor:
             if dev.has_fp16:
                 p_h = ihsh.power(dev.id, Nf, df, f0, t, y, dy, nterms=1, normalization=norm)
                 assert int(np.argmax(p_h)) == int(np.argmax(p_cpu))
+
+    def test_abi_and_nonfinite_time_rejection(self):
+        from toeplitz_ls.offload.vulkan._lib import load_library
+
+        lib = load_library()
+        assert int(lib.tls_vk_abi_version()) == 1
+        dev = _get_device()
+        t, y, dy, _ = _make_signal(M=64, seed=505)
+        for bad_val in (np.nan, np.inf, -np.inf):
+            t_bad = t.copy()
+            t_bad[17] = bad_val
+            with pytest.raises((ValueError, RuntimeError)):
+                tlsf.power(dev.id, 64, 0.05, 0.05, t_bad, y, dy, nterms=1)
+            with pytest.raises((ValueError, RuntimeError)):
+                ihsf.power(dev.id, 64, 0.05, 0.05, t_bad, y, dy, nterms=1)
+
+    def test_clustered_points_bucket_scan_and_flat_snapping(self):
+        dev = _get_device()
+        rng = np.random.default_rng(909)
+        # Half of M=16000 clustered in a single NuFFT window (stresses nufft_bucket_scan),
+        # rest spread over [0, 100] so the system stays well-conditioned.
+        M = 16000
+        t = np.empty(M, dtype=np.float64)
+        t[: M // 2] = 50.0 + rng.uniform(-0.01, 0.01, M // 2)
+        t[M // 2 :] = np.linspace(0.0, 100.0, M - M // 2, dtype=np.float64)
+        t.sort()
+        y = 0.8 * np.sin(2.0 * np.pi * 0.37 * t) + 0.1 * rng.standard_normal(M)
+        dy = np.ones(M, dtype=np.float64)
+        for Nf, df, f0 in ((1024, 0.002, 0.1), (1024, 0.001, 1e6 + 1e-6)):
+            p_cpu = cpu.tls.power(Nf, df, f0, t, y, dy, nterms=2, solver="levinson")
+            p_df = tlsdf.power(dev.id, Nf, df, f0, t, y, dy, nterms=2)
+            np.testing.assert_allclose(p_df, p_cpu, rtol=1e-6, atol=1e-6, equal_nan=True)
+
+    def test_repeated_flat_plan_sizes(self):
+        dev = _get_device()
+        t, y, dy, _ = _make_signal(M=256, seed=606)
+        for Nf in (2048, 4096, 1024, 8192, 4096):
+            p_cpu = cpu.tlsf.power(Nf, 0.005, 0.01, t, y, dy, nterms=2, solver="levinson")
+            p_gpu = tlsf.power(dev.id, Nf, 0.005, 0.01, t, y, dy, nterms=2)
+            np.testing.assert_allclose(p_gpu, p_cpu, rtol=2e-3, atol=2e-3, equal_nan=True)

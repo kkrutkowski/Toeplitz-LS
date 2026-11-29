@@ -71,6 +71,9 @@ def load_library():
         lib_path = _resolve_library_path()
         lib = ctypes.CDLL(str(lib_path))
         bind_offload_abi(lib, "tls_vk")
+        abi_ver = int(lib.tls_vk_abi_version())
+        if abi_ver != 1:
+            raise RuntimeError(f"Unsupported Vulkan offload ABI version {abi_ver} in {lib_path} (expected 1)")
         _LIB = lib
         return lib
 

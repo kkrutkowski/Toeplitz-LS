@@ -72,12 +72,41 @@ static void create_global_instance(void) {
     ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     ci.pApplicationInfo = &app;
 
+    const char* inst_exts[2];
+    uint32_t n_inst_exts = 0;
+#ifdef VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME
+    if (vkEnumerateInstanceExtensionProperties) {
+        uint32_t prop_cnt = 0;
+        if (vkEnumerateInstanceExtensionProperties(nullptr, &prop_cnt, nullptr) == VK_SUCCESS && prop_cnt > 0) {
+            VkExtensionProperties* props = (VkExtensionProperties*)calloc(prop_cnt, sizeof(*props));
+            if (props && vkEnumerateInstanceExtensionProperties(nullptr, &prop_cnt, props) == VK_SUCCESS) {
+                for (uint32_t i = 0; i < prop_cnt; ++i) {
+                    if (strcmp(props[i].extensionName, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME) == 0) {
+                        inst_exts[n_inst_exts++] = VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME;
+                        ci.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+                        break;
+                    }
+                }
+            }
+            free(props);
+        }
+    }
+#endif
+    ci.enabledExtensionCount = n_inst_exts;
+    ci.ppEnabledExtensionNames = (n_inst_exts > 0) ? inst_exts : nullptr;
+
     VkResult r = vkCreateInstance(&ci, nullptr, &g_instance);
     if (r != VK_SUCCESS && api_ver > VK_API_VERSION_1_1) {
         app.apiVersion = VK_API_VERSION_1_1;
         r = vkCreateInstance(&ci, nullptr, &g_instance);
     }
-    if (r != VK_SUCCESS || !vk_loader_load_instance(g_instance)) {
+    if (r != VK_SUCCESS) {
+        g_instance = VK_NULL_HANDLE;
+        return;
+    }
+    if (!vk_loader_load_instance(g_instance)) {
+        PFN_vkDestroyInstance destroy_fn = vkGetInstanceProcAddr ? (PFN_vkDestroyInstance)vkGetInstanceProcAddr(g_instance, "vkDestroyInstance") : nullptr;
+        if (destroy_fn) destroy_fn(g_instance, nullptr);
         g_instance = VK_NULL_HANDLE;
     }
 }
@@ -573,7 +602,7 @@ void vk_device_fft_config_query(const VkDeviceDescriptor* desc, VkDeviceFftConfi
 }
 
 void vk_device_identity_key(const VkDeviceFftConfig* cfg, char* out, size_t out_cap) {
-    snprintf(out, out_cap, "%s|0x%x_0x%x|sg%zu_smem%zu|%s|%s", cfg->device_name, cfg->vendor_id, cfg->device_id, cfg->sub_group_size, cfg->local_mem_size,
+    snprintf(out, out_cap, "%.96s|0x%x_0x%x|sg%zu_smem%zu|%s|%s", cfg->device_name, cfg->vendor_id, cfg->device_id, cfg->sub_group_size, cfg->local_mem_size,
              cfg->driver_version, cfg->backend_tag);
 }
 
@@ -832,8 +861,8 @@ void vk_autotune_resolve_cache_path(const char* explicit_path, char* out, size_t
 void vk_autotune_make_key(const VkDeviceFftConfig* cfg, const char* prec_tag_str, int logN, const char* slot_tag, int sign, char* out, size_t out_cap) {
     char id_key[512];
     vk_device_identity_key(cfg, id_key, sizeof(id_key));
-    snprintf(out, out_cap, "v1|%s|%.220s|%s|s%d|%s|logN=%d", vk_kernel_code_hash(), id_key, prec_tag_str ? prec_tag_str : "f", sign,
-             slot_tag ? slot_tag : "any", logN);
+    snprintf(out, out_cap, "v1|%s|%s|%s|s%d|%s|logN=%d", vk_kernel_code_hash(), id_key, prec_tag_str ? prec_tag_str : "f", sign, slot_tag ? slot_tag : "any",
+             logN);
 }
 
 bool vk_autotune_cache_get(const char* path, const char* key, VkAutotuneEntry* out) {

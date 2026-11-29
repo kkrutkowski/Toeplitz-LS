@@ -24,7 +24,8 @@ enum { PSWF_MAX_W = 36 };
 static inline size_t sz_max(size_t a, size_t b) { return (a > b) ? a : b; }
 
 static inline int bitceil(unsigned int N) {
-    if (N <= 1) return 1;
+    if (N <= 1u) return 1;
+    if (N >= (1u << 30)) return 1 << 30;
     unsigned int v = N - 1U;
     int shift = 0;
     while (v) {
@@ -472,9 +473,11 @@ static const FLOAT PFX(pswf43_coeffs)[19][24] = {
  * ========================================================================= */
 
 static FLOAT *PFX(allocate_aligned)(size_t N) {
-    size_t alloc_size = (sz_max(N * sizeof(FLOAT), 64) + 63) & ~63;
+    size_t elems = (N > 0u) ? N : 1u;
+    if (elems > SIZE_MAX / sizeof(FLOAT) - 64u) return NULL;
+    size_t alloc_size = (sz_max(elems * sizeof(FLOAT), 64) + 63) & ~63;
     FLOAT *ptr = (FLOAT *)nanofft_aligned_alloc(64, alloc_size);
-    if (!ptr) exit(EXIT_FAILURE);
+    if (!ptr) return NULL;
     memset(ptr, 0, alloc_size);
     return ptr;
 }
@@ -585,27 +588,41 @@ typedef struct {
 
 static PFX(MatrixF) * PFX(mat_alloc)(int r, int c) {
     PFX(MatrixF) *M = (PFX(MatrixF) *)nanofft_malloc(sizeof(PFX(MatrixF)));
+    if (!M) return NULL;
     M->rows = r;
     M->cols = c;
-    M->d = (FLOAT *)nanofft_calloc((size_t)r * c, sizeof(FLOAT));
+    M->d = (FLOAT *)nanofft_calloc((size_t)r * (size_t)c, sizeof(FLOAT));
+    if (!M->d) {
+        nanofft_aligned_free(M);
+        return NULL;
+    }
     return M;
 }
 
 static PFX(MatrixC) * PFX(matc_alloc)(int r, int c) {
     PFX(MatrixC) *M = (PFX(MatrixC) *)nanofft_malloc(sizeof(PFX(MatrixC)));
+    if (!M) return NULL;
     M->rows = r;
     M->cols = c;
-    M->r = (FLOAT *)nanofft_calloc((size_t)r * c, sizeof(FLOAT));
-    M->i = (FLOAT *)nanofft_calloc((size_t)r * c, sizeof(FLOAT));
+    M->r = (FLOAT *)nanofft_calloc((size_t)r * (size_t)c, sizeof(FLOAT));
+    M->i = (FLOAT *)nanofft_calloc((size_t)r * (size_t)c, sizeof(FLOAT));
+    if (!M->r || !M->i) {
+        nanofft_aligned_free(M->r);
+        nanofft_aligned_free(M->i);
+        nanofft_aligned_free(M);
+        return NULL;
+    }
     return M;
 }
 
 static void PFX(mat_free)(PFX(MatrixF) * M) {
+    if (!M) return;
     nanofft_aligned_free(M->d);
     nanofft_aligned_free(M);
 }
 
 static void PFX(matc_free)(PFX(MatrixC) * M) {
+    if (!M) return;
     nanofft_aligned_free(M->r);
     nanofft_aligned_free(M->i);
     nanofft_aligned_free(M);
@@ -690,6 +707,7 @@ struct PFX(lra_plan) {
 static PFX(MatrixF) * PFX(chebyshev_mat)(int d, const FLOAT *x, int M) {
     int cols = d + 1;
     PFX(MatrixF) *T = PFX(mat_alloc)(M, cols);
+    if (!T) return NULL;
     for (int i = 0; i < M; ++i) PFX(mat_set)(T, i, 0, FCAST(1.0));
     if (d > 0)
         for (int i = 0; i < M; ++i) PFX(mat_set)(T, i, 1, x[i]);
@@ -700,6 +718,7 @@ static PFX(MatrixF) * PFX(chebyshev_mat)(int d, const FLOAT *x, int M) {
 
 static PFX(MatrixC) * PFX(bessel_mat)(int K) {
     PFX(MatrixC) *C = PFX(matc_alloc)(K, K);
+    if (!C) return NULL;
     FLOAT arg = MUL(FCONST(3.1415926535897931, 1.2246467991473532e-16), FCAST(-0.25));
     for (int p = 0; p < K; ++p) {
         for (int q = 0; q < K; ++q) {
@@ -725,6 +744,7 @@ static PFX(MatrixC) * PFX(bessel_mat)(int K) {
 }
 
 struct PFX(lra_plan) * PFX(lra_initialize_opts)(int max_Mpoints, int max_N, int max_rank, double df, int freq_factor, int vec_mode) {
+    if (max_Mpoints <= 0 || max_N <= 0 || max_N > (1 << 30) || max_rank <= 0 || freq_factor <= 0) return NULL;
     struct PFX(lra_plan) *plan = (struct PFX(lra_plan) *)nanofft_calloc(1, sizeof(struct PFX(lra_plan)));
     if (!plan) return NULL;
     plan->max_Mpoints = max_Mpoints;
@@ -736,12 +756,16 @@ struct PFX(lra_plan) * PFX(lra_initialize_opts)(int max_Mpoints, int max_N, int 
     plan->Nfft_allocated = next_fast_len(max_N);
     plan->Nfft = plan->Nfft_allocated;
 
-    plan->Tidx = (int *)nanofft_malloc((size_t)max_Mpoints * freq_factor * sizeof(int));
-    plan->conjU_r = (FLOAT *)nanofft_calloc((size_t)max_Mpoints * max_rank * freq_factor, sizeof(FLOAT));
-    plan->conjU_i = (FLOAT *)nanofft_calloc((size_t)max_Mpoints * max_rank * freq_factor, sizeof(FLOAT));
-    plan->conjV = (FLOAT *)nanofft_calloc((size_t)plan->Nfft_allocated * max_rank, sizeof(FLOAT));
+    plan->Tidx = (int *)nanofft_malloc((size_t)max_Mpoints * (size_t)freq_factor * sizeof(int));
+    plan->conjU_r = (FLOAT *)nanofft_calloc((size_t)max_Mpoints * (size_t)max_rank * (size_t)freq_factor, sizeof(FLOAT));
+    plan->conjU_i = (FLOAT *)nanofft_calloc((size_t)max_Mpoints * (size_t)max_rank * (size_t)freq_factor, sizeof(FLOAT));
+    plan->conjV = (FLOAT *)nanofft_calloc((size_t)plan->Nfft_allocated * (size_t)max_rank, sizeof(FLOAT));
+    if (!plan->Tidx || !plan->conjU_r || !plan->conjU_i || !plan->conjV) {
+        PFX(free_lra_plan)(plan);
+        return NULL;
+    }
 
-    size_t V_size = (size_t)plan->Nfft_allocated * max_rank;
+    size_t V_size = (size_t)plan->Nfft_allocated * (size_t)max_rank;
     if (plan->is_breadth) {
         plan->bfft_real = PFX(allocate_aligned_bvec)((size_t)plan->Nfft_allocated);
         plan->bfft_imag = PFX(allocate_aligned_bvec)((size_t)plan->Nfft_allocated);
@@ -750,6 +774,10 @@ struct PFX(lra_plan) * PFX(lra_initialize_opts)(int max_Mpoints, int max_N, int 
         plan->btemp_i = PFX(allocate_aligned_bvec)(V_size);
         plan->btemp_comp_r = PFX(allocate_aligned_bvec)(V_size);
         plan->btemp_comp_i = PFX(allocate_aligned_bvec)(V_size);
+        if (!plan->bfft_real || !plan->bfft_imag || !plan->nanofft_p || !plan->btemp_r || !plan->btemp_i || !plan->btemp_comp_r || !plan->btemp_comp_i) {
+            PFX(free_lra_plan)(plan);
+            return NULL;
+        }
     } else {
         plan->fft_real = PFX(allocate_aligned)(plan->Nfft_allocated);
         plan->fft_imag = PFX(allocate_aligned)(plan->Nfft_allocated);
@@ -758,6 +786,10 @@ struct PFX(lra_plan) * PFX(lra_initialize_opts)(int max_Mpoints, int max_N, int 
         plan->temp_i = (FLOAT *)nanofft_calloc(V_size, sizeof(FLOAT));
         plan->temp_comp_r = (FLOAT *)nanofft_calloc(V_size, sizeof(FLOAT));
         plan->temp_comp_i = (FLOAT *)nanofft_calloc(V_size, sizeof(FLOAT));
+        if (!plan->fft_real || !plan->fft_imag || !plan->nanofft_p || !plan->temp_r || !plan->temp_i || !plan->temp_comp_r || !plan->temp_comp_i) {
+            PFX(free_lra_plan)(plan);
+            return NULL;
+        }
     }
     return plan;
 }
@@ -767,6 +799,7 @@ struct PFX(lra_plan) * PFX(lra_initialize)(int max_Mpoints, int max_N, int max_r
 }
 
 void PFX(lra_precompute)(struct PFX(lra_plan) * plan, const nufft_input_t *x, int Mpoints, int N, int rank) {
+    if (!plan || !x) return;
     plan->Mpoints = Mpoints;
     plan->N = N;
     plan->K = rank;
@@ -776,7 +809,8 @@ void PFX(lra_precompute)(struct PFX(lra_plan) * plan, const nufft_input_t *x, in
     for (int f_idx = 0; f_idx < plan->num_factors; ++f_idx) {
         int k_factor = f_idx + 1;
 
-        nufft_input_t *x_scaled = (nufft_input_t *)nanofft_malloc(Mpoints * sizeof(nufft_input_t));
+        nufft_input_t *x_scaled = (nufft_input_t *)nanofft_malloc((size_t)Mpoints * sizeof(nufft_input_t));
+        if (!x_scaled) return;
         for (int i = 0; i < Mpoints; ++i) {
 #ifdef DOUBLE_DOUBLE
             x_scaled[i] = dd_mul(x[i], dd_make(plan->df * k_factor, 0.0));
@@ -789,8 +823,14 @@ void PFX(lra_precompute)(struct PFX(lra_plan) * plan, const nufft_input_t *x, in
         int *current_Tidx = plan->Tidx + offset_T;
         get_lra_params(x_scaled, Mpoints, Nfft, current_Tidx);
 
-        FLOAT *er = (FLOAT *)nanofft_malloc(Mpoints * sizeof(FLOAT));
-        FLOAT *scaled = (FLOAT *)nanofft_malloc(Mpoints * sizeof(FLOAT));
+        FLOAT *er = (FLOAT *)nanofft_malloc((size_t)Mpoints * sizeof(FLOAT));
+        FLOAT *scaled = (FLOAT *)nanofft_malloc((size_t)Mpoints * sizeof(FLOAT));
+        if (!er || !scaled) {
+            nanofft_aligned_free(er);
+            nanofft_aligned_free(scaled);
+            nanofft_aligned_free(x_scaled);
+            return;
+        }
         for (int i = 0; i < Mpoints; ++i) {
 #ifdef DOUBLE_DOUBLE
             dd_t z = dd_mul(x_scaled[i], dd_make((double)Nfft, 0.0));
@@ -806,6 +846,13 @@ void PFX(lra_precompute)(struct PFX(lra_plan) * plan, const nufft_input_t *x, in
         PFX(MatrixF) *Tcheb_U = PFX(chebyshev_mat)(rank - 1, scaled, Mpoints);
         nanofft_aligned_free(scaled);
         PFX(MatrixC) *B = PFX(bessel_mat)(rank);
+        if (!Tcheb_U || !B) {
+            PFX(mat_free)(Tcheb_U);
+            PFX(matc_free)(B);
+            nanofft_aligned_free(er);
+            nanofft_aligned_free(x_scaled);
+            return;
+        }
 
         size_t offset_U = (size_t)f_idx * plan->max_Mpoints * plan->max_K;
         for (int i = 0; i < Mpoints; ++i) {
@@ -833,6 +880,7 @@ void PFX(lra_precompute)(struct PFX(lra_plan) * plan, const nufft_input_t *x, in
     }
 
     FLOAT *X = (FLOAT *)nanofft_malloc((size_t)Nfft * sizeof(FLOAT));
+    if (!X) return;
     for (int w = 0; w < Nfft; ++w) {
 #if defined(HALF)
         X[w] = FCAST((2.0 * (double)w) / (double)Nfft - 1.0);
@@ -842,6 +890,7 @@ void PFX(lra_precompute)(struct PFX(lra_plan) * plan, const nufft_input_t *x, in
     }
     PFX(MatrixF) *Tcheb_V = PFX(chebyshev_mat)(rank - 1, X, Nfft);
     nanofft_aligned_free(X);
+    if (!Tcheb_V) return;
     for (int w = 0; w < Nfft; ++w) {
         for (int k = 0; k < rank; ++k) plan->conjV[(size_t)w * rank + k] = PFX(mat_get)(Tcheb_V, w, k);
     }
@@ -1308,256 +1357,7 @@ static void PFX(pswf0_batch)(const FLOAT *__restrict__ z_arr, FLOAT *__restrict_
 
 #if !defined(DOUBLE_DOUBLE)
 
-enum { PSWF_PROL_MAX_M = 160, PSWF_PPOLY_MAX_NC = 16 };
-
-static inline double PFX(hypot2_safe)(double a, double b) {
-    double aa = fabs(a);
-    double bb = fabs(b);
-    if (aa < bb) {
-        double tmp = aa;
-        aa = bb;
-        bb = tmp;
-    }
-    if (aa == 0.0) return 0.0;
-    double r = bb / aa;
-    return aa * sqrt(1.0 + r * r);
-}
-
-/* Implicit-shift QL for eigenvalues of a symmetric tridiagonal matrix
- * (diag d[0..m-1], subdiag e[0..m-2] with e[m-1] = 0). */
-static bool PFX(prol_tql1)(int m, double *d, double *e) {
-    e[m - 1] = 0.0;
-    for (int l = 0; l < m; ++l) {
-        int iter = 0;
-        for (;;) {
-            int k = l;
-            while (k < m - 1) {
-                double dd = fabs(d[k]) + fabs(d[k + 1]);
-                if (fabs(e[k]) <= DBL_EPSILON * dd) break;
-                ++k;
-            }
-            if (k == l) break;
-            if (++iter > 40) return false;
-
-            double g = (d[l + 1] - d[l]) / (2.0 * e[l]);
-            double r = PFX(hypot2_safe)(g, 1.0);
-            double shift = (g >= 0.0) ? (g + r) : (g - r);
-            g = d[k] - d[l] + e[l] / shift;
-
-            double s = 1.0;
-            double c = 1.0;
-            double p = 0.0;
-            int broken = 0;
-            for (int i = k - 1; i >= l; --i) {
-                double f = s * e[i];
-                double b = c * e[i];
-                r = PFX(hypot2_safe)(f, g);
-                e[i + 1] = r;
-                if (r == 0.0) {
-                    d[i + 1] -= p;
-                    e[k] = 0.0;
-                    broken = 1;
-                    break;
-                }
-                s = f / r;
-                c = g / r;
-                g = d[i + 1] - p;
-                r = (d[i] - g) * s + 2.0 * c * b;
-                p = s * r;
-                d[i + 1] = g + p;
-                g = c * r - b;
-            }
-            if (!broken) {
-                d[l] -= p;
-                e[l] = g;
-                e[k] = 0.0;
-            }
-        }
-    }
-    return true;
-}
-
-typedef struct {
-    int n_terms;
-    double leg_c[PSWF_PROL_MAX_M];
-    double rec_a[PSWF_PROL_MAX_M];
-    double rec_b[PSWF_PROL_MAX_M];
-    double rec_c[PSWF_PROL_MAX_M];
-    double inv_val0;
-} PFX(pswf_leg_data);
-
-/* Exact Legendre-basis eigensolver for the zeroth prolate spheroidal wave
- * function psi_0^c(x) on [-1, 1], normalized so psi_0^c(0) = 1. */
-static bool PFX(pswf_leg_init)(PFX(pswf_leg_data) * out, double c) {
-    static const int ns[20] = {48, 64, 80, 92, 106, 120, 130, 144, 156, 168, 178, 190, 202, 214, 224, 236, 248, 258, 268, 280};
-    int n_full;
-    if (c < 200.0) {
-        int idx = (int)(c / 10.0);
-        if (idx < 0) idx = 0;
-        if (idx > 19) idx = 19;
-        n_full = ns[idx];
-    } else {
-        n_full = (int)(c * 1.5);
-    }
-    int m = (n_full + 1) / 2;
-    if (m < 24) m = 24;
-    if (m > PSWF_PROL_MAX_M) m = PSWF_PROL_MAX_M;
-
-    double diag[PSWF_PROL_MAX_M];
-    double off[PSWF_PROL_MAX_M];
-    double d_work[PSWF_PROL_MAX_M];
-    double e_work[PSWF_PROL_MAX_M];
-
-    double c2 = c * c;
-    double max_entry = 0.0;
-    for (int i = 0; i < m; ++i) {
-        double k = 2.0 * (double)i;
-        double beta0 = (i == 0) ? (1.0 / 3.0) : (((k + 1.0) * (k + 1.0) / (2.0 * k + 3.0) + k * k / (2.0 * k - 1.0)) / (2.0 * k + 1.0));
-        diag[i] = k * (k + 1.0) + c2 * beta0;
-        if (fabs(diag[i]) > max_entry) max_entry = fabs(diag[i]);
-        if (i < m - 1) {
-            double gamma0 = (k + 1.0) * (k + 2.0) / ((2.0 * k + 1.0) * (2.0 * k + 3.0));
-            double scale = sqrt((k + 0.5) / (k + 2.5));
-            off[i] = c2 * gamma0 * scale;
-            if (fabs(off[i]) > max_entry) max_entry = fabs(off[i]);
-        } else {
-            off[i] = 0.0;
-        }
-        d_work[i] = diag[i];
-        e_work[i] = off[i];
-    }
-
-    if (!PFX(prol_tql1)(m, d_work, e_work)) return false;
-
-    double lambda = d_work[0];
-    for (int i = 1; i < m; ++i) {
-        if (d_work[i] < lambda) lambda = d_work[i];
-    }
-
-    /* Tridiagonal LU with partial pivoting on (T - lambda * I) for inverse iteration. */
-    double u0[PSWF_PROL_MAX_M];
-    double u1[PSWF_PROL_MAX_M];
-    double u2[PSWF_PROL_MAX_M];
-    double lfac[PSWF_PROL_MAX_M];
-    unsigned char swap_row[PSWF_PROL_MAX_M];
-
-    double sub_next = (m > 1) ? off[0] : 0.0;
-    double cur0 = diag[0] - lambda;
-    double cur1 = (m > 1) ? off[0] : 0.0;
-    double piv_floor = (max_entry > 0.0 ? max_entry : 1.0) * 1e-30;
-
-    for (int i = 0; i < m - 1; ++i) {
-        double next0 = diag[i + 1] - lambda;
-        double next1 = (i + 2 < m) ? off[i + 1] : 0.0;
-        if (fabs(sub_next) > fabs(cur0)) {
-            swap_row[i] = 1;
-            u0[i] = sub_next;
-            u1[i] = next0;
-            u2[i] = next1;
-            double fac = cur0 / u0[i];
-            lfac[i] = fac;
-            cur0 = cur1 - fac * u1[i];
-            cur1 = -fac * u2[i];
-        } else {
-            swap_row[i] = 0;
-            if (fabs(cur0) < piv_floor) cur0 = (cur0 >= 0.0) ? piv_floor : -piv_floor;
-            u0[i] = cur0;
-            u1[i] = cur1;
-            u2[i] = 0.0;
-            double fac = sub_next / u0[i];
-            lfac[i] = fac;
-            cur0 = next0 - fac * u1[i];
-            cur1 = next1;
-        }
-        sub_next = (i + 2 < m) ? off[i + 1] : 0.0;
-    }
-    if (fabs(cur0) < piv_floor) cur0 = (cur0 >= 0.0) ? piv_floor : -piv_floor;
-    u0[m - 1] = cur0;
-    u1[m - 1] = 0.0;
-    u2[m - 1] = 0.0;
-    swap_row[m - 1] = 0;
-    lfac[m - 1] = 0.0;
-
-    double vec[PSWF_PROL_MAX_M];
-    for (int i = 0; i < m; ++i) vec[i] = 1.0 / (double)(i + 1);
-
-    for (int it = 0; it < 4; ++it) {
-        for (int i = 0; i < m - 1; ++i) {
-            if (swap_row[i]) {
-                double tmp = vec[i];
-                vec[i] = vec[i + 1];
-                vec[i + 1] = tmp;
-            }
-            vec[i + 1] -= lfac[i] * vec[i];
-        }
-        vec[m - 1] /= u0[m - 1];
-        if (m >= 2) vec[m - 2] = (vec[m - 2] - u1[m - 2] * vec[m - 1]) / u0[m - 2];
-        for (int i = m - 3; i >= 0; --i) vec[i] = (vec[i] - u1[i] * vec[i + 1] - u2[i] * vec[i + 2]) / u0[i];
-
-        double norm2 = 0.0;
-        for (int i = 0; i < m; ++i) norm2 += vec[i] * vec[i];
-        if (!(norm2 > 0.0)) return false;
-        double inv_norm = 1.0 / sqrt(norm2);
-        for (int i = 0; i < m; ++i) vec[i] *= inv_norm;
-    }
-
-    double max_c = 0.0;
-    for (int i = 0; i < m; ++i) {
-        out->leg_c[i] = vec[i] * sqrt(2.0 * (double)i + 0.5);
-        double ac = fabs(out->leg_c[i]);
-        if (ac > max_c) max_c = ac;
-    }
-    if (!(max_c > 0.0)) return false;
-
-    int n_terms = m;
-    double trim_tol = max_c * 1e-16;
-    while (n_terms > 1 && fabs(out->leg_c[n_terms - 1]) <= trim_tol) --n_terms;
-    out->n_terms = n_terms;
-
-    /* 2-step even-Legendre recurrence coefficients for P_{2(i+1)}(x) from P_{2i}, P_{2(i-1)}. */
-    for (int i = 1; i < n_terms - 1; ++i) {
-        double n = 2.0 * (double)i;
-        double denom_a = (n + 2.0) * (n + 1.0);
-        double denom_bc = denom_a * (2.0 * n - 1.0);
-        out->rec_a[i] = (2.0 * n + 3.0) * (2.0 * n + 1.0) / denom_a;
-        out->rec_b[i] = -(2.0 * n + 1.0) * (2.0 * n * n + 2.0 * n - 1.0) / denom_bc;
-        out->rec_c[i] = -n * (n - 1.0) * (2.0 * n + 3.0) / denom_bc;
-    }
-
-    out->inv_val0 = 1.0;
-    double val0 = out->leg_c[0];
-    if (n_terms > 1) {
-        double p_prev = 1.0;
-        double p_curr = -0.5;
-        val0 += out->leg_c[1] * p_curr;
-        for (int i = 1; i < n_terms - 1; ++i) {
-            double p_next = out->rec_b[i] * p_curr + out->rec_c[i] * p_prev;
-            val0 += out->leg_c[i + 1] * p_next;
-            p_prev = p_curr;
-            p_curr = p_next;
-        }
-    }
-    if (fabs(val0) < 1e-30) return false;
-    out->inv_val0 = 1.0 / val0;
-    return true;
-}
-
-static inline double PFX(pswf_leg_eval)(const PFX(pswf_leg_data) * data, double x) {
-    double x2 = x * x;
-    double sum = data->leg_c[0];
-    if (data->n_terms > 1) {
-        double p_prev = 1.0;
-        double p_curr = 1.5 * x2 - 0.5;
-        sum += data->leg_c[1] * p_curr;
-        for (int i = 1; i < data->n_terms - 1; ++i) {
-            double p_next = (data->rec_a[i] * x2 + data->rec_b[i]) * p_curr + data->rec_c[i] * p_prev;
-            sum += data->leg_c[i + 1] * p_next;
-            p_prev = p_curr;
-            p_curr = p_next;
-        }
-    }
-    return sum * data->inv_val0;
-}
+enum { PSWF_PPOLY_MAX_NC = 16 };
 
 /* Build transposed piecewise-polynomial coefficients on [-1, 1] for w equal
  * panels via Type-1 Chebyshev interpolation of exact Legendre psi_0^c.
@@ -1566,20 +1366,6 @@ static inline double PFX(pswf_leg_eval)(const PFX(pswf_leg_data) * data, double 
 static bool PFX(pswf_build_ppoly_scaled)(int w, bool mode43, bool use_geo_scale, double xi_max_d, int *out_nc, int *out_stride, FLOAT **out_coeffs) {
     if (w < 1 || w > PSWF_MAX_W) return false;
 
-    double c = NANOFFT_PI * (double)w * (mode43 ? 0.625 : 0.75) - 0.05;
-    PFX(pswf_leg_data) leg;
-    if (!PFX(pswf_leg_init)(&leg, c)) return false;
-
-    int nc_fit = w + 3;
-    if (nc_fit > PSWF_PPOLY_MAX_NC) nc_fit = PSWF_PPOLY_MAX_NC;
-    if (nc_fit < 4) nc_fit = 4;
-
-    double nodes[PSWF_PPOLY_MAX_NC];
-    for (int k = 0; k < nc_fit; ++k) {
-        nodes[k] = cos(NANOFFT_PI * (double)(2 * k + 1) / (double)(2 * nc_fit));
-    }
-
-    int half_w = (w + 1) / 2;
     double panel_mono[PSWF_MAX_W][PSWF_PPOLY_MAX_NC];
 #    if defined(DOUBLE)
     const double tol = 1e-15;
@@ -1588,48 +1374,8 @@ static bool PFX(pswf_build_ppoly_scaled)(int w, bool mode43, bool use_geo_scale,
 #    else
     const double tol = 1e-7;
 #    endif
-    const double cutoff = tol * 0.05;
-    int nc_needed = 4;
-
-    double inv_w = 1.0 / (double)w;
-    for (int j = 0; j < half_w; ++j) {
-        double shift = (double)(2 * j + 1 - w);
-        double dd[PSWF_PPOLY_MAX_NC];
-        for (int k = 0; k < nc_fit; ++k) {
-            double z = (nodes[k] + shift) * inv_w;
-            dd[k] = PFX(pswf_leg_eval)(&leg, z);
-        }
-        /* Newton divided differences in place. */
-        for (int step = 1; step < nc_fit; ++step) {
-            for (int k = nc_fit - 1; k >= step; --k) {
-                dd[k] = (dd[k] - dd[k - 1]) / (nodes[k] - nodes[k - step]);
-            }
-        }
-        /* Convert Newton form to ascending monomial coefficients mono[0..nc_fit-1]. */
-        double mono[PSWF_PPOLY_MAX_NC];
-        for (int k = 0; k < nc_fit; ++k) mono[k] = 0.0;
-        mono[0] = dd[nc_fit - 1];
-        for (int step = nc_fit - 2; step >= 0; --step) {
-            double xk = nodes[step];
-            for (int k = nc_fit - 1; k >= 1; --k) mono[k] = mono[k - 1] - xk * mono[k];
-            mono[0] = dd[step] - xk * mono[0];
-        }
-
-        int deg_j = nc_fit - 1;
-        while (deg_j >= 4 && fabs(mono[deg_j]) < cutoff) --deg_j;
-        if (deg_j + 1 > nc_needed) nc_needed = deg_j + 1;
-
-        for (int k = 0; k < nc_fit; ++k) panel_mono[j][k] = mono[k];
-        int mirror = w - 1 - j;
-        if (mirror != j) {
-            for (int k = 0; k < nc_fit; ++k) panel_mono[mirror][k] = (k & 1) ? -mono[k] : mono[k];
-        }
-    }
-
-    /* Keep nc even so the symmetric Horner split (k_odd / k_even) is branch-free. */
-    int nc = nc_needed;
-    if (nc & 1) ++nc;
-    if (nc > PSWF_PPOLY_MAX_NC) nc = PSWF_PPOLY_MAX_NC;
+    int nc = 0, nc_fit = 0;
+    if (!tls_pswf_build_ppoly_mono(w, mode43 ? 1 : 0, tol, &nc, &nc_fit, panel_mono)) return false;
 
     int stride = PFX(round_up_int)(w, INTERNAL_VEC_LEN);
     FLOAT *coeffs = NULL;
@@ -2199,7 +1945,7 @@ static FLOAT PFX(pswf_compute_geo_scale)(const struct PFX(pswf_plan) * plan) {
 
 static struct PFX(pswf_plan) *
     PFX(pswf_initialize_impl)(int Mpoints, int N, int w, double df, int freq_factor, const char upsamp[2], int spread_mode, int vec_mode, int use_geo_scale) {
-    if (!upsamp) return NULL;
+    if (!upsamp || Mpoints <= 0 || N <= 0 || N > (1 << 29) || freq_factor <= 0) return NULL;
 
     bool mode21 = (upsamp[0] == '2' && upsamp[1] == '1');
     bool mode43 = (upsamp[0] == '4' && upsamp[1] == '3');
@@ -2250,8 +1996,12 @@ static struct PFX(pswf_plan) *
         if (f32_bytes < 64u) f32_bytes = 64u;
         plan->deconv_f32 = (float *)nanofft_aligned_alloc(64, f32_bytes);
         plan->slot_deconv_compact_f32 = (float *)nanofft_aligned_alloc(64, f32_bytes);
-        if (plan->deconv_f32) memset(plan->deconv_f32, 0, f32_bytes);
-        if (plan->slot_deconv_compact_f32) memset(plan->slot_deconv_compact_f32, 0, f32_bytes);
+        if (!plan->deconv_f32 || !plan->slot_deconv_compact_f32) {
+            PFX(free_pswf_plan)(plan);
+            return NULL;
+        }
+        memset(plan->deconv_f32, 0, f32_bytes);
+        memset(plan->slot_deconv_compact_f32, 0, f32_bytes);
     }
 #else
     plan->kernel_scale = PFX(pswf_compute_geo_scale)(plan);
@@ -2262,6 +2012,10 @@ static struct PFX(pswf_plan) *
     plan->phi_hat = (FLOAT *)nanofft_malloc((size_t)plan->Nout * sizeof(FLOAT));
     plan->slot_phi_hat_compact = PFX(allocate_aligned)((size_t)plan->Nout);
     plan->slot_deconv_compact = PFX(allocate_aligned)((size_t)plan->Nout);
+    if (!plan->phi_hat || !plan->slot_phi_hat_compact || !plan->slot_deconv_compact) {
+        PFX(free_pswf_plan)(plan);
+        return NULL;
+    }
 #endif
 
     if (plan->is_breadth) {
@@ -2271,12 +2025,20 @@ static struct PFX(pswf_plan) *
             plan->fft_alloc_len = plan->Nfft + plan->spread_pad;
             plan->spread_first_idx = (int *)nanofft_malloc((size_t)Mpoints * (size_t)freq_factor * sizeof(int));
             plan->spread_z = (FLOAT *)nanofft_malloc((size_t)Mpoints * (size_t)freq_factor * sizeof(FLOAT));
+            if (!plan->spread_first_idx || !plan->spread_z) {
+                PFX(free_pswf_plan)(plan);
+                return NULL;
+            }
         } else {
             plan->spread_stride = plan->w;
             plan->spread_pad = plan->w;
             plan->fft_alloc_len = plan->Nfft + plan->spread_pad;
             plan->spread_first_idx = (int *)nanofft_malloc((size_t)Mpoints * (size_t)freq_factor * sizeof(int));
             plan->spread_weight = PFX(allocate_aligned)((size_t)Mpoints * (size_t)plan->w * (size_t)freq_factor);
+            if (!plan->spread_first_idx || !plan->spread_weight) {
+                PFX(free_pswf_plan)(plan);
+                return NULL;
+            }
         }
         plan->deconv = (FLOAT *)nanofft_malloc((size_t)plan->Nout * sizeof(FLOAT));
         plan->bfft_real = PFX(allocate_aligned_bvec)((size_t)plan->fft_alloc_len);
@@ -2289,6 +2051,10 @@ static struct PFX(pswf_plan) *
         plan->nvalid = 0;
         plan->slot_deconv = PFX(allocate_aligned)((size_t)plan->slots);
         plan->bperm_scratch = PFX(allocate_aligned_bvec)((size_t)plan->slots);
+        if (!plan->deconv || !plan->bfft_real || !plan->bfft_imag || !plan->nanofft_p || !plan->slot_deconv || !plan->bperm_scratch) {
+            PFX(free_pswf_plan)(plan);
+            return NULL;
+        }
         return plan;
     }
 
@@ -2298,12 +2064,20 @@ static struct PFX(pswf_plan) *
         plan->fft_alloc_len = plan->Nfft + plan->spread_pad;
         plan->spread_first_idx = (int *)nanofft_malloc((size_t)Mpoints * (size_t)freq_factor * sizeof(int));
         plan->spread_z = (FLOAT *)nanofft_malloc((size_t)Mpoints * (size_t)freq_factor * sizeof(FLOAT));
+        if (!plan->spread_first_idx || !plan->spread_z) {
+            PFX(free_pswf_plan)(plan);
+            return NULL;
+        }
     } else {
         plan->spread_stride = PFX(round_up_int)(plan->w + INTERNAL_VEC_LEN - 1, INTERNAL_VEC_LEN);
         plan->spread_pad = plan->spread_stride;
         plan->fft_alloc_len = plan->Nfft + plan->spread_pad;
         plan->spread_base_idx = (int *)nanofft_malloc((size_t)Mpoints * (size_t)freq_factor * sizeof(int));
         plan->spread_weight = PFX(allocate_aligned)((size_t)Mpoints * (size_t)plan->spread_stride * (size_t)freq_factor);
+        if (!plan->spread_base_idx || !plan->spread_weight) {
+            PFX(free_pswf_plan)(plan);
+            return NULL;
+        }
     }
     plan->deconv = (FLOAT *)nanofft_malloc((size_t)plan->Nout * sizeof(FLOAT));
 
@@ -2320,6 +2094,11 @@ static struct PFX(pswf_plan) *
     plan->nvalid = 0;
     plan->slot_deconv = PFX(allocate_aligned)((size_t)plan->slots);
     plan->perm_scratch = PFX(allocate_aligned)((size_t)plan->slots);
+    if (!plan->deconv || !plan->shift_r || !plan->shift_i || !plan->fft_real || !plan->fft_imag || !plan->nanofft_p || !plan->slot_deconv ||
+        !plan->perm_scratch) {
+        PFX(free_pswf_plan)(plan);
+        return NULL;
+    }
     return plan;
 }
 
@@ -2438,6 +2217,7 @@ static void PFX(pswf_build_slot_tables)(struct PFX(pswf_plan) * plan) {
 }
 
 void PFX(pswf_precompute)(struct PFX(pswf_plan) * plan, const nufft_input_t *x) {
+    if (!plan || !x) return;
     plan->slot_tables_built = 0;
     bool mode43 = (plan->upsamp[0] == '4' && plan->upsamp[1] == '3');
     int p = mode43 ? (4 * plan->w + 16) : (int)(1.5 * plan->w + 2);
@@ -2446,6 +2226,12 @@ void PFX(pswf_precompute)(struct PFX(pswf_plan) * plan, const nufft_input_t *x) 
     FLOAT *gl_nodes = PFX(allocate_aligned)(num_gl_nodes);
     FLOAT *gl_weights = PFX(allocate_aligned)(num_gl_nodes);
     FLOAT *precomp_vals = PFX(allocate_aligned)(num_gl_nodes);
+    if (!gl_nodes || !gl_weights || !precomp_vals) {
+        nanofft_aligned_free(gl_nodes);
+        nanofft_aligned_free(gl_weights);
+        nanofft_aligned_free(precomp_vals);
+        return;
+    }
 
     PFX(get_lege_roots)(num_gl_nodes, gl_nodes, gl_weights);
 #if !defined(DOUBLE_DOUBLE)
@@ -2662,7 +2448,11 @@ void PFX(pswf_precompute)(struct PFX(pswf_plan) * plan, const nufft_input_t *x) 
                 } else {
 #    endif
                     double phase = xm * out_shift;
-                    double p_int = (double)((int)phase);
+#    if defined(__SSE4_1__) || defined(__AVX__) || defined(__AVX512F__) || defined(__aarch64__)
+                    double p_int = trunc(phase);
+#    else
+                double p_int = (double)((int)phase);
+#    endif
                     double phase_frac = phase - p_int;
                     current_shift_r[m] = M_COS2PI(FCAST(phase_frac));
                     current_shift_i[m] = M_SIN2PI(FCAST(phase_frac));
@@ -2696,7 +2486,11 @@ void PFX(pswf_precompute)(struct PFX(pswf_plan) * plan, const nufft_input_t *x) 
                 } else {
 #    endif
                     double phase = xm * out_shift;
-                    double p_int = (double)((int)phase);
+#    if defined(__SSE4_1__) || defined(__AVX__) || defined(__AVX512F__) || defined(__aarch64__)
+                    double p_int = trunc(phase);
+#    else
+                double p_int = (double)((int)phase);
+#    endif
                     double phase_frac = phase - p_int;
                     current_shift_r[m] = M_COS2PI(FCAST(phase_frac));
                     current_shift_i[m] = M_SIN2PI(FCAST(phase_frac));

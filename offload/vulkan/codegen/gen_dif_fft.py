@@ -256,7 +256,7 @@ f16vec2 fft_shuf_xor(f16vec2 v, uint mask) {
         + glsl_f16x2_math()
         + f"""
 #define REAL f16vec2
-#define SMEM_T uint
+#define SMEM_T f16vec2
 #define BUF_T uint
 #define DECONV_T float16_t
 #define ZERO_R kZero_f16x2
@@ -282,8 +282,8 @@ void fft_csqr(f16vec2 ar, f16vec2 ai, out f16vec2 or_, out f16vec2 oi) {{
 void fft_cmul_sqrt1_2(bool neg_re, bool pos_sign, f16vec2 dr, f16vec2 di, out f16vec2 or_, out f16vec2 oi) {{
     f16x2_cmul_sqrt1_2_rt(neg_re, dr, di, pos_sign, or_, oi);
 }}
-uint to_smem(f16vec2 r) {{ return f16x2_to_u32(r); }}
-f16vec2 from_smem(uint s) {{ return u32_to_f16x2(s); }}
+f16vec2 to_smem(f16vec2 r) {{ return r; }}
+f16vec2 from_smem(f16vec2 s) {{ return s; }}
 {shuf}
 """
     )
@@ -652,81 +652,47 @@ REAL load_deconv_val(uint d0, uint d1, uint ci, uint log_n1) {{ return dec_buf[d
 def _emit_epilogue_block(chunk: int, w: int, get_val_fn) -> str:
     """Emit compact-slot filtering + optional deconvolution epilogue."""
     lines = ["if (valid0) {"]
-    lines.append("  if (SPEC_COMPACT_MODE == 0u) {")
-    for m in range(chunk):
-        vr, vi = get_val_fn(m)
-        lines.append(f"    store_elem(g_out0, g_out1, out_base + {m * w}u, valid0, valid1, {vr}, {vi});")
-    lines.append("  } else {")
     if w >= 8:
-        lines.append("    bool keep = false; uint ci0 = 0u; uint ci_stride = 0u;")
-        lines.append("    if (SPEC_COMPACT_MODE == 1u) {")
-        lines.append("      uint r = l & 3u; keep = (r == 0u || r == 3u);")
-        lines.append("      ci0 = ((out_base >> 2u) << 1u) + ((r == 3u) ? 1u : 0u);")
-        lines.append(f"      ci_stride = {w >> 1}u;")
-        lines.append("    } else {")
-        lines.append("      uint r = l & 7u; keep = (r != 1u && r != 6u);")
-        lines.append("      uint off = r - ((r >= 2u) ? 1u : 0u) - ((r >= 7u) ? 1u : 0u);")
-        lines.append("      ci0 = (out_base >> 3u) * 6u + off;")
-        lines.append(f"      ci_stride = {(w >> 3) * 6}u;")
-        lines.append("    }")
-        lines.append("    if (keep) {")
-        lines.append("      if (SPEC_APPLY_DECONV != 0u) {")
+        lines.append("  bool keep = true; uint ci0 = out_base; uint ci_stride = %du;" % w)
+        lines.append("  if (SPEC_COMPACT_MODE == 1u) {")
+        lines.append("    uint r = l & 3u; keep = (r == 0u || r == 3u);")
+        lines.append("    ci0 = ((out_base >> 2u) << 1u) + ((r == 3u) ? 1u : 0u);")
+        lines.append(f"    ci_stride = {w >> 1}u;")
+        lines.append("  } else if (SPEC_COMPACT_MODE != 0u) {")
+        lines.append("    uint r = l & 7u; keep = (r != 1u && r != 6u);")
+        lines.append("    uint off = r - ((r >= 2u) ? 1u : 0u) - ((r >= 7u) ? 1u : 0u);")
+        lines.append("    ci0 = (out_base >> 3u) * 6u + off;")
+        lines.append(f"    ci_stride = {(w >> 3) * 6}u;")
+        lines.append("  }")
+        lines.append("  if (keep) {")
+        lines.append("    bool do_dec = (SPEC_COMPACT_MODE != 0u && SPEC_APPLY_DECONV != 0u);")
         for m in range(chunk):
             vr, vi = get_val_fn(m)
-            lines.append(f"        {{ uint ci = ci0 + {m}u * ci_stride; REAL dv = load_deconv_val(d_dec0, d_dec1, ci, pc.log_n1);")
-            lines.append(f"          store_elem(g_out0, g_out1, ci, valid0, valid1, fft_mul({vr}, dv), fft_mul({vi}, dv)); }}")
-        lines.append("      } else {")
-        for m in range(chunk):
-            vr, vi = get_val_fn(m)
-            lines.append(f"        store_elem(g_out0, g_out1, ci0 + {m}u * ci_stride, valid0, valid1, {vr}, {vi});")
-        lines.append("      }")
-        lines.append("    }")
+            lines.append(f"    store_epilogue_elem(g_out0, g_out1, d_dec0, d_dec1, ci0 + {m}u * ci_stride, do_dec, valid0, valid1, {vr}, {vi});")
+        lines.append("  }")
     else:
         # w == 4
-        lines.append("    if (SPEC_COMPACT_MODE == 1u) {")
-        lines.append("      if (l == 0u || l == 3u) {")
-        lines.append("        uint ci0 = ((out_base >> 2u) << 1u) + ((l == 3u) ? 1u : 0u);")
-        lines.append("        if (SPEC_APPLY_DECONV != 0u) {")
-        for m in range(chunk):
-            vr, vi = get_val_fn(m)
-            lines.append(f"          {{ uint ci = ci0 + {m * 2}u; REAL dv = load_deconv_val(d_dec0, d_dec1, ci, pc.log_n1);")
-            lines.append(f"            store_elem(g_out0, g_out1, ci, valid0, valid1, fft_mul({vr}, dv), fft_mul({vi}, dv)); }}")
-        lines.append("        } else {")
-        for m in range(chunk):
-            vr, vi = get_val_fn(m)
-            lines.append(f"          store_elem(g_out0, g_out1, ci0 + {m * 2}u, valid0, valid1, {vr}, {vi});")
-        lines.append("        }")
-        lines.append("      }")
-        lines.append("    } else {")
-        lines.append("      uint blk0 = (out_base >> 3u) * 6u;")
-        lines.append("      if (l != 1u) {")
-        lines.append("        uint off_e = (l >= 2u) ? (l - 1u) : l;")
-        lines.append("        if (SPEC_APPLY_DECONV != 0u) {")
+        lines.append("  bool keep_e = true, keep_o = true;")
+        lines.append("  uint ci_e0 = out_base, ci_o0 = out_base + 4u;")
+        lines.append("  uint stride_e = 8u, stride_o = 8u;")
+        lines.append("  bool do_dec = (SPEC_COMPACT_MODE != 0u && SPEC_APPLY_DECONV != 0u);")
+        lines.append("  if (SPEC_COMPACT_MODE == 1u) {")
+        lines.append("    keep_e = (l == 0u || l == 3u); keep_o = keep_e;")
+        lines.append("    ci_e0 = ((out_base >> 2u) << 1u) + ((l == 3u) ? 1u : 0u);")
+        lines.append("    ci_o0 = ci_e0 + 2u;")
+        lines.append("    stride_e = 4u; stride_o = 4u;")
+        lines.append("  } else if (SPEC_COMPACT_MODE != 0u) {")
+        lines.append("    uint blk0 = (out_base >> 3u) * 6u;")
+        lines.append("    keep_e = (l != 1u); keep_o = (l != 2u);")
+        lines.append("    ci_e0 = blk0 + ((l >= 2u) ? (l - 1u) : l);")
+        lines.append("    ci_o0 = blk0 + ((l == 3u) ? 5u : (l + 3u));")
+        lines.append("    stride_e = 6u; stride_o = 6u;")
+        lines.append("  }")
         for k in range(chunk // 2):
-            vr, vi = get_val_fn(2 * k)
-            lines.append(f"          {{ uint ci = blk0 + {k * 6}u + off_e; REAL dv = load_deconv_val(d_dec0, d_dec1, ci, pc.log_n1);")
-            lines.append(f"            store_elem(g_out0, g_out1, ci, valid0, valid1, fft_mul({vr}, dv), fft_mul({vi}, dv)); }}")
-        lines.append("        } else {")
-        for k in range(chunk // 2):
-            vr, vi = get_val_fn(2 * k)
-            lines.append(f"          store_elem(g_out0, g_out1, blk0 + {k * 6}u + off_e, valid0, valid1, {vr}, {vi});")
-        lines.append("        }")
-        lines.append("      }")
-        lines.append("      if (l != 2u) {")
-        lines.append("        uint off_o = (l == 3u) ? 5u : (l + 3u);")
-        lines.append("        if (SPEC_APPLY_DECONV != 0u) {")
-        for k in range(chunk // 2):
-            vr, vi = get_val_fn(2 * k + 1)
-            lines.append(f"          {{ uint ci = blk0 + {k * 6}u + off_o; REAL dv = load_deconv_val(d_dec0, d_dec1, ci, pc.log_n1);")
-            lines.append(f"            store_elem(g_out0, g_out1, ci, valid0, valid1, fft_mul({vr}, dv), fft_mul({vi}, dv)); }}")
-        lines.append("        } else {")
-        for k in range(chunk // 2):
-            vr, vi = get_val_fn(2 * k + 1)
-            lines.append(f"          store_elem(g_out0, g_out1, blk0 + {k * 6}u + off_o, valid0, valid1, {vr}, {vi});")
-        lines.append("        }")
-        lines.append("      }")
-        lines.append("    }")
-    lines.append("  }")
+            vr_e, vi_e = get_val_fn(2 * k)
+            vr_o, vi_o = get_val_fn(2 * k + 1)
+            lines.append(f"  if (keep_e) store_epilogue_elem(g_out0, g_out1, d_dec0, d_dec1, ci_e0 + {k}u * stride_e, do_dec, valid0, valid1, {vr_e}, {vi_e});")
+            lines.append(f"  if (keep_o) store_epilogue_elem(g_out0, g_out1, d_dec0, d_dec1, ci_o0 + {k}u * stride_o, do_dec, valid0, valid1, {vr_o}, {vi_o});")
     lines.append("}")
     return "\n".join(lines) + "\n"
 
@@ -1107,6 +1073,14 @@ layout(push_constant) uniform PC {
     uint in_offset;
     uint out_offset;
 } pc;
+void store_epilogue_elem(uint g_out0, uint g_out1, uint d_dec0, uint d_dec1, uint ci, bool do_deconv, bool valid0, bool valid1, REAL vr, REAL vi) {
+    if (do_deconv) {
+        REAL dv = load_deconv_val(d_dec0, d_dec1, ci, pc.log_n1);
+        vr = fft_mul(vr, dv);
+        vi = fft_mul(vi, dv);
+    }
+    store_elem(g_out0, g_out1, ci, valid0, valid1, vr, vi);
+}
 """
         + reg_base_code
         + "\n".join(fc_lines)

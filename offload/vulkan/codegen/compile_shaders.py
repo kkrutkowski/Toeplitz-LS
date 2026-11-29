@@ -178,6 +178,8 @@ def _compile_one(task: tuple[str, dict, str, str, str, str, str, str, str]) -> t
             raise RuntimeError(f"NoContraction Fma audit FAILED for DF shader '{name}': {len(missing_fma)} Fma ops lost NoContraction!")
 
     src_hash_path.write_text(src_digest + "\n", encoding="utf-8")
+    for tmp in (raw_spv, patched_spv, Path(spv_dir) / f"{name}.spvasm"):
+        tmp.unlink(missing_ok=True)
     return name, opt_spv.read_bytes(), 0
 
 
@@ -226,22 +228,32 @@ const char*            vk_shader_bundle_hash(void);
         "",
     ]
 
+    canonical_by_hash: dict[str, str] = {}
+    spv_entries: list[tuple[str, str, int]] = []
+    dedup_saved = 0
     for name, raw_bytes in compiled:
         if len(raw_bytes) % 4 != 0:
             raise RuntimeError(f"SPIR-V for {name} has non-multiple-of-4 size {len(raw_bytes)}")
         nwords = len(raw_bytes) // 4
-        words = [int.from_bytes(raw_bytes[i * 4 : (i + 1) * 4], "little") for i in range(nwords)]
-        c_parts.append(f"static const uint32_t kSpv_{name}[{nwords}] = {{")
-        for row_start in range(0, nwords, 8):
-            chunk = ", ".join(f"0x{w:08x}u" for w in words[row_start : row_start + 8])
-            c_parts.append(f"    {chunk},")
-        c_parts.append("};")
+        blob_hash = hashlib.sha256(raw_bytes).hexdigest()
+        canon_name = canonical_by_hash.get(blob_hash)
+        if canon_name is None:
+            canonical_by_hash[blob_hash] = name
+            spv_entries.append((name, name, nwords))
+            words = [int.from_bytes(raw_bytes[i * 4 : (i + 1) * 4], "little") for i in range(nwords)]
+            c_parts.append(f"static const uint32_t kSpv_{name}[{nwords}] = {{")
+            for row_start in range(0, nwords, 8):
+                chunk = ", ".join(f"0x{w:08x}u" for w in words[row_start : row_start + 8])
+                c_parts.append(f"    {chunk},")
+            c_parts.append("};")
+        else:
+            dedup_saved += len(raw_bytes)
+            spv_entries.append((name, canon_name, nwords))
 
     c_parts.append("")
     c_parts.append(f"static const VkEmbeddedSpirv kAllSpirv[{len(compiled)}] = {{")
-    for name, raw_bytes in compiled:
-        nwords = len(raw_bytes) // 4
-        c_parts.append(f'    {{"{name}", kSpv_{name}, {nwords}u}},')
+    for name, canon_name, nwords in spv_entries:
+        c_parts.append(f'    {{"{name}", kSpv_{canon_name}, {nwords}u}},')
     c_parts.append("};")
     c_parts.append("")
     c_parts.append("const VkEmbeddedSpirv* vk_get_embedded_spirv(VkShaderId id) {")
@@ -298,6 +310,14 @@ def main() -> int:
 
     shaders = collect_all_shaders()
     names_sorted = sorted(shaders.keys())
+    active_names = set(names_sorted)
+    for stale_path in spv_dir.iterdir():
+        stem = stale_path.name.split(".", 1)[0]
+        if stem not in active_names or stale_path.name.endswith((".raw.spv", ".patched.spv", ".spvasm")):
+            stale_path.unlink(missing_ok=True)
+    for stale_glsl in glsl_dir.iterdir():
+        if stale_glsl.stem not in active_names or stale_glsl.suffix != ".comp":
+            stale_glsl.unlink(missing_ok=True)
     tasks = [(name, shaders[name], str(glsl_dir), str(spv_dir), glslc, spirv_val, spirv_opt, spirv_dis, spirv_as) for name in names_sorted]
 
     compiled_map: dict[str, bytes] = {}

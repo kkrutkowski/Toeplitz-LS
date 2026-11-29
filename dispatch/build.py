@@ -46,12 +46,26 @@ BASE_DEFINES = ("MAX_TWIDDLE_REUSE=16",)
 # Flags shared by every gcc/clang family build.  -O3 + -ffast-math is the
 # maximum optimisation level every compiler in the matrix supports; the
 # double-double translation units opt out of fast-math separately.
-GNU_CFLAGS = ("-std=gnu11", "-O3", "-ffast-math", "-fPIC", "-Wall", "-Wextra", "-Werror", "-fvisibility=hidden", "-DTLS_BUILD_SHARED")
+GNU_CFLAGS = (
+    "-std=gnu11",
+    "-O3",
+    "-ffast-math",
+    "-fPIC",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-fvisibility=hidden",
+    "-fno-asynchronous-unwind-tables",
+    "-ffunction-sections",
+    "-fdata-sections",
+    "-DTLS_BUILD_SHARED",
+    "-DTLS_WHEEL_EXPORTS",
+)
 GNU_DD_CFLAGS = ("-fno-fast-math",)
 
 # clang-cl spelling of the same policy.  /O2 is clang's -O3 in MSVC mode;
 # /fp:fast is its fast-math, /fp:precise is the double-double opt-out.
-CL_CFLAGS = ("/O2", "/fp:fast", "/MT", "/W4", "/DTLS_BUILD_SHARED")
+CL_CFLAGS = ("/O2", "/fp:fast", "/MT", "/W4", "/DTLS_BUILD_SHARED", "/DTLS_WHEEL_EXPORTS")
 CL_DD_CFLAGS = ("/fp:precise",)
 
 
@@ -126,8 +140,10 @@ def link_command(tc, *, objs, out, variant, musl_tmp=None):
     cmd += ["-shared", "-o", str(out), *[str(o) for o in objs]]
     if "macos" in tc.name:
         # Do not bake the build machine's absolute path into LC_ID_DYLIB, and
-        # strip debug/local symbols before zig writes LC_CODE_SIGNATURE.
-        cmd += ["-Wl,-install_name,@loader_path/" + out.name, "-Wl,-S", "-Wl,-x"]
+        # strip dead functions/debug/local symbols before zig writes LC_CODE_SIGNATURE.
+        cmd += ["-Wl,-install_name,@loader_path/" + out.name, "-Wl,-dead_strip", "-Wl,-S", "-Wl,-x"]
+    else:
+        cmd += ["-Wl,--gc-sections", "-Wl,-O1"]
     if tc.musl_soname:
         # musl's own shared object has no usable SONAME on every distro, and
         # musllinux wheels must record the canonical one.  Linking against a

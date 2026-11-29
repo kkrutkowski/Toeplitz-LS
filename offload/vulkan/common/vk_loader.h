@@ -13,10 +13,12 @@
 /* Global entry points (available immediately after vk_loader_init()) */
 extern PFN_vkGetInstanceProcAddr tls_pfn_vkGetInstanceProcAddr;
 extern PFN_vkEnumerateInstanceVersion tls_pfn_vkEnumerateInstanceVersion;
+extern PFN_vkEnumerateInstanceExtensionProperties tls_pfn_vkEnumerateInstanceExtensionProperties;
 extern PFN_vkCreateInstance tls_pfn_vkCreateInstance;
 
 /* Instance & device entry points (available after vk_loader_load_instance()) */
 #define TLS_VK_INSTANCE_FUNCS(X)                \
+    X(vkDestroyInstance)                        \
     X(vkEnumeratePhysicalDevices)               \
     X(vkEnumerateDeviceExtensionProperties)     \
     X(vkGetPhysicalDeviceProperties)            \
@@ -74,7 +76,9 @@ TLS_VK_INSTANCE_FUNCS(TLS_VK_DECL_PFN)
 /* Redirect direct vk* calls to the dynamically loaded function pointers. */
 #define vkGetInstanceProcAddr tls_pfn_vkGetInstanceProcAddr
 #define vkEnumerateInstanceVersion tls_pfn_vkEnumerateInstanceVersion
+#define vkEnumerateInstanceExtensionProperties tls_pfn_vkEnumerateInstanceExtensionProperties
 #define vkCreateInstance tls_pfn_vkCreateInstance
+#define vkDestroyInstance tls_pfn_vkDestroyInstance
 #define vkEnumeratePhysicalDevices tls_pfn_vkEnumeratePhysicalDevices
 #define vkEnumerateDeviceExtensionProperties tls_pfn_vkEnumerateDeviceExtensionProperties
 #define vkGetPhysicalDeviceProperties tls_pfn_vkGetPhysicalDeviceProperties

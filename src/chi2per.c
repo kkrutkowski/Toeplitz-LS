@@ -4,6 +4,7 @@
 #include <nanofft_precision.h>
 #include <nufft1.h>
 #include <scaling.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -508,7 +509,12 @@ static inline cybenko_model_t cybenko_model_init(int d, double M) {
     m.mean_S = 2.0 * d_dbl;
     m.k_eff = (m.mean_S * m.mean_S) / m.var_S;
     m.theta_eff = m.var_S / m.mean_S;
+#if !defined(_WIN32) && (defined(_GNU_SOURCE) || defined(_DEFAULT_SOURCE) || defined(__APPLE__) || (defined(_XOPEN_SOURCE) && _XOPEN_SOURCE >= 500))
+    int lgamma_sign = 0;
+    m.lgamma_k = lgamma_r(m.k_eff, &lgamma_sign);
+#else
     m.lgamma_k = lgamma(m.k_eff);
+#endif
     m.inv_2d = 1.0 / (2.0 * d_dbl);
 
     double n = 2.0 * d_dbl;
@@ -2437,11 +2443,14 @@ static int solve_periodogram_breadth_vec(const BREADTH_VEC *Sw, const BREADTH_VE
 #if defined(HALF)
 static int fastchi2_core(const double *t, const float *y_f, const double *y_d, const float *dy_f, const double *dy_d, int M, double f0, double df, int N,
                          int degree, int backend, int solver, int normalization, int spreading, int vectorize, float *power, float *cond) {
-    if (!t || (!y_f && !y_d) || (!dy_f && !dy_d) || !power || M <= 0 || N <= 0 || degree <= 0 || f0 < 0.0 || df <= 0.0) return CHI2PER_ERR_ARGUMENT;
+    if (!t || (!y_f && !y_d) || (!dy_f && !dy_d) || !power || M <= 0 || N <= 0 || degree <= 0 || !double_is_finite_bits(f0) || !double_is_finite_bits(df) ||
+        f0 < 0.0 || df <= 0.0)
+        return CHI2PER_ERR_ARGUMENT;
 #else
 int CHI2_PREFIX(fastchi2_opts)(const TIME_INPUT_T *t, const FLOAT *y, const FLOAT *dy, int M, double f0, double df, int N, int degree, int backend, int solver,
                                int normalization, int spreading, int vectorize, OUT_FLOAT *power, OUT_FLOAT *cond) {
-    if (!t || !y || !dy || !power || M <= 0 || N <= 0 || degree <= 0 || f0 < 0.0 || df <= 0.0) return CHI2PER_ERR_ARGUMENT;
+    if (!t || !y || !dy || !power || M <= 0 || N <= 0 || degree <= 0 || !double_is_finite_bits(f0) || !double_is_finite_bits(df) || f0 < 0.0 || df <= 0.0)
+        return CHI2PER_ERR_ARGUMENT;
 #endif
     if (normalization < TLS_NORM_STANDARD || normalization > TLS_NORM_REGULARIZED) return CHI2PER_ERR_ARGUMENT;
     if (spreading < TLS_SPREAD_AUTO || spreading > TLS_SPREAD_PIECEWISE) return CHI2PER_ERR_ARGUMENT;
@@ -2501,7 +2510,7 @@ int CHI2_PREFIX(fastchi2_opts)(const TIME_INPUT_T *t, const FLOAT *y, const FLOA
         status = CHI2PER_ERR_ALLOC;
         goto cleanup;
     }
-    const double t_mid = 0.5 * (t[0] + t[M - 1]);
+    const double t_mid = 0.5 * t[0] + 0.5 * t[M - 1];
     double dy_min_d = dy_d ? dy_d[0] : (double)dy_f[0];
     for (int m = 0; m < M; ++m) {
         const double dm = dy_d ? dy_d[m] : (double)dy_f[m];
@@ -2596,6 +2605,12 @@ int CHI2_PREFIX(fastchi2_opts)(const TIME_INPUT_T *t, const FLOAT *y, const FLOA
 
     const double row_scale_d = (double)nfft / ws_d;
     const bool merge_row_scale = use_pswf && (row_scale_d < 32768.0) && (tls_tuning_ihs_deconv() == TLS_IHS_DECONV_POST);
+    double rscale1_d = row_scale_d;
+    double rscale2_d = 1.0;
+    if (!merge_row_scale && rscale1_d >= 32768.0) {
+        rscale1_d = sqrt(row_scale_d);
+        rscale2_d = row_scale_d / rscale1_d;
+    }
 
     if (backend == CHI2PER_BACKEND_PSWF43) {
         plan = NUFFT_PSWF_INIT_OPTS(M, plan_block, NUFFT_W43, df, max_factor, "43", spread_mode, vec_mode);
@@ -2630,12 +2645,14 @@ int CHI2_PREFIX(fastchi2_opts)(const TIME_INPUT_T *t, const FLOAT *y, const FLOA
      * chi2_ref = 1.0 entering the FP16 solvers (prevents underflow of R^2).
      * For PSWF backends with merge_row_scale, this factor is folded into the
      * deconvolution table so only a single multiply pass is needed. */
-    const FLOAT row_scale = FCAST(row_scale_d);
+    const FLOAT row_scale = FCAST(rscale1_d);
+    const FLOAT row_scale2 = FCAST(rscale2_d);
+    const bool two_stage_rscale = (rscale2_d != 1.0);
     const FLOAT ws_fft = FCAST(1.0);
     const FLOAT yws_fft = FCAST(yws_d / ws_d);
     FLOAT chi2_ref = FCAST(chi2_ref_d / ws_d);
 #else
-    TIME_INPUT_T t_mid = MUL(FCONST(0.5), ADD(t[0], t[M - 1]));
+    TIME_INPUT_T t_mid = ADD(MUL(FCONST(0.5), t[0]), MUL(FCONST(0.5), t[M - 1]));
     FLOAT dy_min = dy[0];
     double dy_min_d = TO_DOUBLE(dy_min);
     for (int m = 0; m < M; ++m) {
@@ -2783,6 +2800,7 @@ int CHI2_PREFIX(fastchi2_opts)(const TIME_INPUT_T *t, const FLOAT *y, const FLOA
         const BREADTH_COMPUTE_VEC v_zero = BREADTH_ZERO;
 #if defined(HALF)
         const BREADTH_COMPUTE_VEC v_rscale = BREADTH_SPLAT(row_scale);
+        const BREADTH_COMPUTE_VEC v_rscale2 = BREADTH_SPLAT(row_scale2);
 #endif
 
         for (size_t block_base = 0; block_base < num_blocks; block_base += (size_t)BREADTH_VEC_LEN) {
@@ -2826,6 +2844,14 @@ int CHI2_PREFIX(fastchi2_opts)(const TIME_INPUT_T *t, const FLOAT *y, const FLOA
                             STORE_BVEC(&cyw_q[k], BREADTH_MUL(LOAD_BVEC(&cyw_q[k]), v_rscale));
                             STORE_BVEC(&syw_q[k], BREADTH_MUL(LOAD_BVEC(&syw_q[k]), v_rscale));
                         }
+                        if (two_stage_rscale) {
+                            for (int k = 0; k < block; ++k) {
+                                STORE_BVEC(&cw_q[k], BREADTH_MUL(LOAD_BVEC(&cw_q[k]), v_rscale2));
+                                STORE_BVEC(&sw_q[k], BREADTH_MUL(LOAD_BVEC(&sw_q[k]), v_rscale2));
+                                STORE_BVEC(&cyw_q[k], BREADTH_MUL(LOAD_BVEC(&cyw_q[k]), v_rscale2));
+                                STORE_BVEC(&syw_q[k], BREADTH_MUL(LOAD_BVEC(&syw_q[k]), v_rscale2));
+                            }
+                        }
                     }
 #endif
                 } else {
@@ -2836,6 +2862,12 @@ int CHI2_PREFIX(fastchi2_opts)(const TIME_INPUT_T *t, const FLOAT *y, const FLOA
                         for (int k = 0; k < block; ++k) {
                             STORE_BVEC(&cw_q[k], BREADTH_MUL(LOAD_BVEC(&cw_q[k]), v_rscale));
                             STORE_BVEC(&sw_q[k], BREADTH_MUL(LOAD_BVEC(&sw_q[k]), v_rscale));
+                        }
+                        if (two_stage_rscale) {
+                            for (int k = 0; k < block; ++k) {
+                                STORE_BVEC(&cw_q[k], BREADTH_MUL(LOAD_BVEC(&cw_q[k]), v_rscale2));
+                                STORE_BVEC(&sw_q[k], BREADTH_MUL(LOAD_BVEC(&sw_q[k]), v_rscale2));
+                            }
                         }
                     }
 #endif
@@ -2945,6 +2977,14 @@ int CHI2_PREFIX(fastchi2_opts)(const TIME_INPUT_T *t, const FLOAT *y, const FLOA
                         cyw_q[k] = MUL(cyw_q[k], row_scale);
                         syw_q[k] = MUL(syw_q[k], row_scale);
                     }
+                    if (two_stage_rscale) {
+                        for (int k = 0; k < count; ++k) {
+                            cw_q[k] = MUL(cw_q[k], row_scale2);
+                            sw_q[k] = MUL(sw_q[k], row_scale2);
+                            cyw_q[k] = MUL(cyw_q[k], row_scale2);
+                            syw_q[k] = MUL(syw_q[k], row_scale2);
+                        }
+                    }
                 }
 #endif
             } else {
@@ -2955,6 +2995,12 @@ int CHI2_PREFIX(fastchi2_opts)(const TIME_INPUT_T *t, const FLOAT *y, const FLOA
                     for (int k = 0; k < count; ++k) {
                         cw_q[k] = MUL(cw_q[k], row_scale);
                         sw_q[k] = MUL(sw_q[k], row_scale);
+                    }
+                    if (two_stage_rscale) {
+                        for (int k = 0; k < count; ++k) {
+                            cw_q[k] = MUL(cw_q[k], row_scale2);
+                            sw_q[k] = MUL(sw_q[k], row_scale2);
+                        }
                     }
                 }
 #endif
@@ -3016,12 +3062,14 @@ cleanup:
 #if defined(HALF)
 #    if defined(TLS_HALF_HAS_NATIVE_EMBED) && !defined(HALF_NATIVE_EMBED)
 static int tlsh_native_dispatch_enabled(void) {
-    static int cached = -1;
-    if (cached < 0) {
+    static atomic_int cached = -1;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v < 0) {
         unsigned long long f = tls_cpu_features();
-        cached = (f & (TLS_CPU_AVX512FP16 | TLS_CPU_FP16)) ? 1 : 0;
+        v = (f & (TLS_CPU_AVX512FP16 | TLS_CPU_FP16)) ? 1 : 0;
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
     }
-    return cached;
+    return v;
 }
 #    endif
 
@@ -3077,7 +3125,9 @@ int tlsh_using_native_fp16(void) {
 
 static int ihs_core(const double *t, const float *y_f, const double *y_d, const float *dy_f, const double *dy_d, int M, double f0, double df, int N, int degree,
                     int backend, int normalization, int spreading, int vectorize, float *power) {
-    if (!t || (!y_f && !y_d) || (!dy_f && !dy_d) || !power || M <= 0 || N <= 0 || degree <= 0 || f0 < 0.0 || df <= 0.0) return CHI2PER_ERR_ARGUMENT;
+    if (!t || (!y_f && !y_d) || (!dy_f && !dy_d) || !power || M <= 0 || N <= 0 || degree <= 0 || !double_is_finite_bits(f0) || !double_is_finite_bits(df) ||
+        f0 < 0.0 || df <= 0.0)
+        return CHI2PER_ERR_ARGUMENT;
 #else
 int CHI2_PREFIX(fastchi2_spread)(const TIME_INPUT_T *t, const FLOAT *y, const FLOAT *dy, int M, double f0, double df, int N, int degree, int backend,
                                  int solver, int normalization, int spreading, FLOAT *power, FLOAT *cond) {
@@ -3101,7 +3151,8 @@ int CHI2_PREFIX(fastchi2)(const TIME_INPUT_T *t, const FLOAT *y, const FLOAT *dy
 
 int CHI2_PREFIX(ihs_opts)(const TIME_INPUT_T *t, const FLOAT *y, const FLOAT *dy, int M, double f0, double df, int N, int degree, int backend,
                           int normalization, int spreading, int vectorize, FLOAT *power) {
-    if (!t || !y || !dy || !power || M <= 0 || N <= 0 || degree <= 0 || f0 < 0.0 || df <= 0.0) return CHI2PER_ERR_ARGUMENT;
+    if (!t || !y || !dy || !power || M <= 0 || N <= 0 || degree <= 0 || !double_is_finite_bits(f0) || !double_is_finite_bits(df) || f0 < 0.0 || df <= 0.0)
+        return CHI2PER_ERR_ARGUMENT;
 #endif
     if (normalization != TLS_NORM_STANDARD && normalization != TLS_NORM_NLL && normalization != TLS_NORM_IHS_DEFAULT) return CHI2PER_ERR_ARGUMENT;
     if (spreading < TLS_SPREAD_AUTO || spreading > TLS_SPREAD_PIECEWISE) return CHI2PER_ERR_ARGUMENT;
@@ -3146,7 +3197,7 @@ int CHI2_PREFIX(ihs_opts)(const TIME_INPUT_T *t, const FLOAT *y, const FLOAT *dy
         status = CHI2PER_ERR_ALLOC;
         goto cleanup;
     }
-    const double t_mid = 0.5 * (t[0] + t[M - 1]);
+    const double t_mid = 0.5 * t[0] + 0.5 * t[M - 1];
     double dy_min_d = dy_d ? dy_d[0] : (double)dy_f[0];
     for (int m = 0; m < M; ++m) {
         const double dm = dy_d ? dy_d[m] : (double)dy_f[m];
@@ -3250,7 +3301,7 @@ int CHI2_PREFIX(ihs_opts)(const TIME_INPUT_T *t, const FLOAT *y, const FLOAT *dy
     if (!double_is_finite_bits(nll_scale_d) || nll_scale_d < 0.0) nll_scale_d = 0.0;
     OUT_FLOAT nll_scale = (float)nll_scale_d;
 #else
-    TIME_INPUT_T t_mid = MUL(FCONST(0.5), ADD(t[0], t[M - 1]));
+    TIME_INPUT_T t_mid = ADD(MUL(FCONST(0.5), t[0]), MUL(FCONST(0.5), t[M - 1]));
     FLOAT dy_min = dy[0];
     double dy_min_d = TO_DOUBLE(dy_min);
     for (int m = 0; m < M; ++m) {

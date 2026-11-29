@@ -10,6 +10,7 @@
 
 PFN_vkGetInstanceProcAddr tls_pfn_vkGetInstanceProcAddr = nullptr;
 PFN_vkEnumerateInstanceVersion tls_pfn_vkEnumerateInstanceVersion = nullptr;
+PFN_vkEnumerateInstanceExtensionProperties tls_pfn_vkEnumerateInstanceExtensionProperties = nullptr;
 PFN_vkCreateInstance tls_pfn_vkCreateInstance = nullptr;
 
 #define TLS_VK_DEF_PFN(name) PFN_##name tls_pfn_##name = nullptr;
@@ -43,10 +44,16 @@ static bool try_open_loader(const char* path) {
     if (!eiv) {
         eiv = (PFN_vkEnumerateInstanceVersion)vk_os_dlsym(lib, "vkEnumerateInstanceVersion");
     }
+    PFN_vkEnumerateInstanceExtensionProperties eiep =
+        (PFN_vkEnumerateInstanceExtensionProperties)gipa(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties");
+    if (!eiep) {
+        eiep = (PFN_vkEnumerateInstanceExtensionProperties)vk_os_dlsym(lib, "vkEnumerateInstanceExtensionProperties");
+    }
     g_vk_lib = lib;
     tls_pfn_vkGetInstanceProcAddr = gipa;
     tls_pfn_vkCreateInstance = ci;
     tls_pfn_vkEnumerateInstanceVersion = eiv;
+    tls_pfn_vkEnumerateInstanceExtensionProperties = eiep;
     g_loader_ok = true;
     return true;
 }

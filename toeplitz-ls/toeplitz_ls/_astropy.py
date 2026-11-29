@@ -98,9 +98,9 @@ def _make_backend(mod, min_nf_default, min_nf_lra):
             raise ValueError("Number of frequencies must be positive")
         f0_val = float(f0)
         df_val = float(df)
-        if f0_val < 0.0:
+        if not math.isfinite(f0_val) or f0_val < 0.0:
             raise ValueError("Frequencies must be positive")
-        if Nf > 1 and df_val <= 0.0:
+        if Nf > 1 and (not math.isfinite(df_val) or df_val <= 0.0):
             raise ValueError("Frequency steps must be positive")
         if Nf == 1 and (not math.isfinite(df_val) or df_val <= 0.0):
             df_val = 1.0

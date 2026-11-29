@@ -54,7 +54,12 @@ static inline VkCybenkoModel vk_init_cybenko_model(int d, double neff_w) {
     m.mean_S = 2.0 * d_dbl;
     m.k_eff = (m.mean_S * m.mean_S) / m.var_S;
     m.theta_eff = m.var_S / m.mean_S;
+#if !defined(_WIN32) && (defined(_GNU_SOURCE) || defined(_DEFAULT_SOURCE) || defined(__APPLE__) || (defined(_XOPEN_SOURCE) && _XOPEN_SOURCE >= 500))
+    int lgamma_sign = 0;
+    m.lgamma_k = lgamma_r(m.k_eff, &lgamma_sign);
+#else
     m.lgamma_k = lgamma(m.k_eff);
+#endif
     m.inv_2d = 1.0 / (2.0 * d_dbl);
     double n = 2.0 * d_dbl;
     m.sum_N_eff = n * M_dbl - n * (n + 1.0) + (n * (n + 1.0) * (2.0 * n + 1.0)) / (6.0 * M_dbl);
@@ -129,19 +134,39 @@ static inline bool vk_host_ihs_ensure(VkHostIhsData* d, size_t M) {
     return true;
 }
 
+static inline void vk_host_fc2_free(VkHostFastChi2Data* d) {
+    if (!d) return;
+    free(d->x);
+    free(d->w);
+    free(d->yw);
+    free(d->w_tmp);
+    memset(d, 0, sizeof(*d));
+}
+
+static inline void vk_host_ihs_free(VkHostIhsData* d) {
+    if (!d) return;
+    free(d->x);
+    free(d->wy);
+    free(d->w_tmp);
+    memset(d, 0, sizeof(*d));
+}
+
 static inline int vk_preprocess_fastchi2(VkPrecKind prec, const double* t, const float* y_f, const double* y_d, const float* dy_f, const double* dy_d, int M,
                                          int degree, int nfft, VkHostFastChi2Data* out) {
     if (!vk_host_fc2_ensure(out, (size_t)M)) return TLS_VK_ERR_ALLOC;
+    if (!isfinite(t[0]) || !isfinite(t[M - 1])) return TLS_VK_ERR_ARGUMENT;
     const bool use_d = (y_d != nullptr && dy_d != nullptr);
     double* w_d = out->w_tmp;
 
-    const double t_mid = 0.5 * (t[0] + t[M - 1]);
+    const double t_mid = 0.5 * t[0] + 0.5 * t[M - 1];
+    if (!isfinite(t_mid)) return TLS_VK_ERR_ARGUMENT;
     double dy_min = use_d ? dy_d[0] : (double)dy_f[0];
     for (int m = 0; m < M; ++m) {
+        double tm = t[m];
         double dm = use_d ? dy_d[m] : (double)dy_f[m];
-        if (!isfinite(dm) || dm <= 0.0) return TLS_VK_ERR_ARGUMENT;
+        if (!isfinite(tm) || !isfinite(dm) || dm <= 0.0) return TLS_VK_ERR_ARGUMENT;
         if (dm < dy_min) dy_min = dm;
-        double xm = t[m] - t_mid;
+        double xm = tm - t_mid;
         if (prec == VK_PREC_DOUBLE)
             ((double*)out->x)[m] = xm;
         else
@@ -277,16 +302,19 @@ static inline int vk_preprocess_fastchi2(VkPrecKind prec, const double* t, const
 static inline int vk_preprocess_ihs(VkPrecKind prec, const double* t, const float* y_f, const double* y_d, const float* dy_f, const double* dy_d, int M,
                                     int nfft, VkHostIhsData* out) {
     if (!vk_host_ihs_ensure(out, (size_t)M)) return TLS_VK_ERR_ALLOC;
+    if (!isfinite(t[0]) || !isfinite(t[M - 1])) return TLS_VK_ERR_ARGUMENT;
     const bool use_d = (y_d != nullptr && dy_d != nullptr);
     double* w_d = out->w_tmp;
 
-    const double t_mid = 0.5 * (t[0] + t[M - 1]);
+    const double t_mid = 0.5 * t[0] + 0.5 * t[M - 1];
+    if (!isfinite(t_mid)) return TLS_VK_ERR_ARGUMENT;
     double dy_min = use_d ? dy_d[0] : (double)dy_f[0];
     for (int m = 0; m < M; ++m) {
+        double tm = t[m];
         double dm = use_d ? dy_d[m] : (double)dy_f[m];
-        if (!isfinite(dm) || dm <= 0.0) return TLS_VK_ERR_ARGUMENT;
+        if (!isfinite(tm) || !isfinite(dm) || dm <= 0.0) return TLS_VK_ERR_ARGUMENT;
         if (dm < dy_min) dy_min = dm;
-        double xm = t[m] - t_mid;
+        double xm = tm - t_mid;
         if (prec == VK_PREC_DOUBLE)
             ((double*)out->x)[m] = xm;
         else

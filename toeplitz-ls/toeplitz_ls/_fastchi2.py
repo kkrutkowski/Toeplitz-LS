@@ -88,518 +88,198 @@ def _load_library():
 
     lib = _load_native()
 
-    lib.tlsf_fastchi2.argtypes = [
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_float),
-        ctypes.POINTER(ctypes.c_float),
-        ctypes.c_int,
-        ctypes.c_double,
-        ctypes.c_double,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.POINTER(ctypes.c_float),
-        ctypes.POINTER(ctypes.c_float),
-    ]
-    lib.tlsf_fastchi2.restype = ctypes.c_int
+    def _bind(name, argtypes, restype=ctypes.c_int, *, required=False):
+        fn = getattr(lib, name, None)
+        if fn is None:
+            if required:
+                raise AttributeError(f"native library missing required symbol: {name}")
+            return
+        fn.argtypes = argtypes
+        fn.restype = restype
 
-    lib.tls_fastchi2.argtypes = [
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.c_int,
-        ctypes.c_double,
-        ctypes.c_double,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double),
-    ]
-    lib.tls_fastchi2.restype = ctypes.c_int
+    c_d_p = ctypes.POINTER(ctypes.c_double)
+    c_f_p = ctypes.POINTER(ctypes.c_float)
+    c_dd_p = ctypes.POINTER(DD)
 
-    lib.tlsdd_fastchi2.argtypes = [
-        ctypes.POINTER(DD),
-        ctypes.POINTER(DD),
-        ctypes.POINTER(DD),
-        ctypes.c_int,
-        ctypes.c_double,
-        ctypes.c_double,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.POINTER(DD),
-        ctypes.POINTER(DD),
-    ]
-    lib.tlsdd_fastchi2.restype = ctypes.c_int
+    for prefix, t_p, val_p, out_p in (
+        ("tlsf", c_d_p, c_f_p, c_f_p),
+        ("tls", c_d_p, c_d_p, c_d_p),
+        ("tlsdd", c_dd_p, c_dd_p, c_dd_p),
+    ):
+        _bind(
+            f"{prefix}_fastchi2",
+            [
+                t_p,
+                val_p,
+                val_p,
+                ctypes.c_int,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                out_p,
+                out_p,
+            ],
+        )
+        _bind(
+            f"{prefix}_ihs",
+            [t_p, val_p, val_p, ctypes.c_int, ctypes.c_double, ctypes.c_double, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, out_p],
+        )
+        _bind(
+            f"{prefix}_fastchi2_spread",
+            [
+                t_p,
+                val_p,
+                val_p,
+                ctypes.c_int,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                out_p,
+                out_p,
+            ],
+        )
+        _bind(
+            f"{prefix}_ihs_spread",
+            [t_p, val_p, val_p, ctypes.c_int, ctypes.c_double, ctypes.c_double, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, out_p],
+        )
+        _bind(
+            f"{prefix}_fastchi2_opts",
+            [
+                t_p,
+                val_p,
+                val_p,
+                ctypes.c_int,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                out_p,
+                out_p,
+            ],
+            required=True,
+        )
+        _bind(
+            f"{prefix}_ihs_opts",
+            [
+                t_p,
+                val_p,
+                val_p,
+                ctypes.c_int,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                out_p,
+            ],
+            required=True,
+        )
 
-    lib.tlsf_ihs.argtypes = [
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_float),
-        ctypes.POINTER(ctypes.c_float),
-        ctypes.c_int,
-        ctypes.c_double,
-        ctypes.c_double,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.POINTER(ctypes.c_float),
-    ]
-    lib.tlsf_ihs.restype = ctypes.c_int
+    for suffix, val_p in (("", c_f_p), ("_d", c_d_p)):
+        _bind(
+            f"tlsh_fastchi2{suffix}",
+            [
+                c_d_p,
+                val_p,
+                val_p,
+                ctypes.c_int,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                c_f_p,
+                c_f_p,
+            ],
+        )
+        _bind(
+            f"tlsh_fastchi2_spread{suffix}",
+            [
+                c_d_p,
+                val_p,
+                val_p,
+                ctypes.c_int,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                c_f_p,
+                c_f_p,
+            ],
+        )
+        _bind(
+            f"tlsh_fastchi2_opts{suffix}",
+            [
+                c_d_p,
+                val_p,
+                val_p,
+                ctypes.c_int,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                c_f_p,
+                c_f_p,
+            ],
+            required=True,
+        )
+        _bind(
+            f"tlsh_ihs{suffix}",
+            [c_d_p, val_p, val_p, ctypes.c_int, ctypes.c_double, ctypes.c_double, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, c_f_p],
+        )
+        _bind(
+            f"tlsh_ihs_spread{suffix}",
+            [c_d_p, val_p, val_p, ctypes.c_int, ctypes.c_double, ctypes.c_double, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, c_f_p],
+        )
+        _bind(
+            f"tlsh_ihs_opts{suffix}",
+            [
+                c_d_p,
+                val_p,
+                val_p,
+                ctypes.c_int,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                c_f_p,
+            ],
+            required=True,
+        )
 
-    lib.tls_ihs.argtypes = [
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.c_int,
-        ctypes.c_double,
-        ctypes.c_double,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.POINTER(ctypes.c_double),
-    ]
-    lib.tls_ihs.restype = ctypes.c_int
-
-    lib.tlsdd_ihs.argtypes = [
-        ctypes.POINTER(DD),
-        ctypes.POINTER(DD),
-        ctypes.POINTER(DD),
-        ctypes.c_int,
-        ctypes.c_double,
-        ctypes.c_double,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.POINTER(DD),
-    ]
-    lib.tlsdd_ihs.restype = ctypes.c_int
-
-    lib.tlsf_fastchi2_spread.argtypes = [
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_float),
-        ctypes.POINTER(ctypes.c_float),
-        ctypes.c_int,
-        ctypes.c_double,
-        ctypes.c_double,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.POINTER(ctypes.c_float),
-        ctypes.POINTER(ctypes.c_float),
-    ]
-    lib.tlsf_fastchi2_spread.restype = ctypes.c_int
-
-    lib.tls_fastchi2_spread.argtypes = [
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.c_int,
-        ctypes.c_double,
-        ctypes.c_double,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double),
-    ]
-    lib.tls_fastchi2_spread.restype = ctypes.c_int
-
-    lib.tlsdd_fastchi2_spread.argtypes = [
-        ctypes.POINTER(DD),
-        ctypes.POINTER(DD),
-        ctypes.POINTER(DD),
-        ctypes.c_int,
-        ctypes.c_double,
-        ctypes.c_double,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.POINTER(DD),
-        ctypes.POINTER(DD),
-    ]
-    lib.tlsdd_fastchi2_spread.restype = ctypes.c_int
-
-    lib.tlsf_ihs_spread.argtypes = [
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_float),
-        ctypes.POINTER(ctypes.c_float),
-        ctypes.c_int,
-        ctypes.c_double,
-        ctypes.c_double,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.POINTER(ctypes.c_float),
-    ]
-    lib.tlsf_ihs_spread.restype = ctypes.c_int
-
-    lib.tls_ihs_spread.argtypes = [
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.c_int,
-        ctypes.c_double,
-        ctypes.c_double,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.POINTER(ctypes.c_double),
-    ]
-    lib.tls_ihs_spread.restype = ctypes.c_int
-
-    lib.tlsdd_ihs_spread.argtypes = [
-        ctypes.POINTER(DD),
-        ctypes.POINTER(DD),
-        ctypes.POINTER(DD),
-        ctypes.c_int,
-        ctypes.c_double,
-        ctypes.c_double,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.POINTER(DD),
-    ]
-    lib.tlsdd_ihs_spread.restype = ctypes.c_int
-
-    lib.tlsf_fastchi2_opts.argtypes = [
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_float),
-        ctypes.POINTER(ctypes.c_float),
-        ctypes.c_int,
-        ctypes.c_double,
-        ctypes.c_double,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.POINTER(ctypes.c_float),
-        ctypes.POINTER(ctypes.c_float),
-    ]
-    lib.tlsf_fastchi2_opts.restype = ctypes.c_int
-
-    lib.tls_fastchi2_opts.argtypes = [
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.c_int,
-        ctypes.c_double,
-        ctypes.c_double,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double),
-    ]
-    lib.tls_fastchi2_opts.restype = ctypes.c_int
-
-    lib.tlsdd_fastchi2_opts.argtypes = [
-        ctypes.POINTER(DD),
-        ctypes.POINTER(DD),
-        ctypes.POINTER(DD),
-        ctypes.c_int,
-        ctypes.c_double,
-        ctypes.c_double,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.POINTER(DD),
-        ctypes.POINTER(DD),
-    ]
-    lib.tlsdd_fastchi2_opts.restype = ctypes.c_int
-
-    lib.tlsf_ihs_opts.argtypes = [
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_float),
-        ctypes.POINTER(ctypes.c_float),
-        ctypes.c_int,
-        ctypes.c_double,
-        ctypes.c_double,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.POINTER(ctypes.c_float),
-    ]
-    lib.tlsf_ihs_opts.restype = ctypes.c_int
-
-    lib.tls_ihs_opts.argtypes = [
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.c_int,
-        ctypes.c_double,
-        ctypes.c_double,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.POINTER(ctypes.c_double),
-    ]
-    lib.tls_ihs_opts.restype = ctypes.c_int
-
-    lib.tlsdd_ihs_opts.argtypes = [
-        ctypes.POINTER(DD),
-        ctypes.POINTER(DD),
-        ctypes.POINTER(DD),
-        ctypes.c_int,
-        ctypes.c_double,
-        ctypes.c_double,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.POINTER(DD),
-    ]
-    lib.tlsdd_ihs_opts.restype = ctypes.c_int
-
-    lib.tlsh_fastchi2.argtypes = [
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_float),
-        ctypes.POINTER(ctypes.c_float),
-        ctypes.c_int,
-        ctypes.c_double,
-        ctypes.c_double,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.POINTER(ctypes.c_float),
-        ctypes.POINTER(ctypes.c_float),
-    ]
-    lib.tlsh_fastchi2.restype = ctypes.c_int
-
-    lib.tlsh_fastchi2_d.argtypes = [
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.c_int,
-        ctypes.c_double,
-        ctypes.c_double,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.POINTER(ctypes.c_float),
-        ctypes.POINTER(ctypes.c_float),
-    ]
-    lib.tlsh_fastchi2_d.restype = ctypes.c_int
-
-    lib.tlsh_fastchi2_spread.argtypes = [
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_float),
-        ctypes.POINTER(ctypes.c_float),
-        ctypes.c_int,
-        ctypes.c_double,
-        ctypes.c_double,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.POINTER(ctypes.c_float),
-        ctypes.POINTER(ctypes.c_float),
-    ]
-    lib.tlsh_fastchi2_spread.restype = ctypes.c_int
-
-    lib.tlsh_fastchi2_spread_d.argtypes = [
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.c_int,
-        ctypes.c_double,
-        ctypes.c_double,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.POINTER(ctypes.c_float),
-        ctypes.POINTER(ctypes.c_float),
-    ]
-    lib.tlsh_fastchi2_spread_d.restype = ctypes.c_int
-
-    lib.tlsh_fastchi2_opts.argtypes = [
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_float),
-        ctypes.POINTER(ctypes.c_float),
-        ctypes.c_int,
-        ctypes.c_double,
-        ctypes.c_double,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.POINTER(ctypes.c_float),
-        ctypes.POINTER(ctypes.c_float),
-    ]
-    lib.tlsh_fastchi2_opts.restype = ctypes.c_int
-
-    lib.tlsh_fastchi2_opts_d.argtypes = [
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.c_int,
-        ctypes.c_double,
-        ctypes.c_double,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.POINTER(ctypes.c_float),
-        ctypes.POINTER(ctypes.c_float),
-    ]
-    lib.tlsh_fastchi2_opts_d.restype = ctypes.c_int
-
-    lib.tlsh_ihs.argtypes = [
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_float),
-        ctypes.POINTER(ctypes.c_float),
-        ctypes.c_int,
-        ctypes.c_double,
-        ctypes.c_double,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.POINTER(ctypes.c_float),
-    ]
-    lib.tlsh_ihs.restype = ctypes.c_int
-
-    lib.tlsh_ihs_d.argtypes = [
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.c_int,
-        ctypes.c_double,
-        ctypes.c_double,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.POINTER(ctypes.c_float),
-    ]
-    lib.tlsh_ihs_d.restype = ctypes.c_int
-
-    lib.tlsh_ihs_spread.argtypes = [
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_float),
-        ctypes.POINTER(ctypes.c_float),
-        ctypes.c_int,
-        ctypes.c_double,
-        ctypes.c_double,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.POINTER(ctypes.c_float),
-    ]
-    lib.tlsh_ihs_spread.restype = ctypes.c_int
-
-    lib.tlsh_ihs_spread_d.argtypes = [
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.c_int,
-        ctypes.c_double,
-        ctypes.c_double,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.POINTER(ctypes.c_float),
-    ]
-    lib.tlsh_ihs_spread_d.restype = ctypes.c_int
-
-    lib.tlsh_ihs_opts.argtypes = [
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_float),
-        ctypes.POINTER(ctypes.c_float),
-        ctypes.c_int,
-        ctypes.c_double,
-        ctypes.c_double,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.POINTER(ctypes.c_float),
-    ]
-    lib.tlsh_ihs_opts.restype = ctypes.c_int
-
-    lib.tlsh_ihs_opts_d.argtypes = [
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.c_int,
-        ctypes.c_double,
-        ctypes.c_double,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.POINTER(ctypes.c_float),
-    ]
-    lib.tlsh_ihs_opts_d.restype = ctypes.c_int
-
-    lib.tlsh_using_native_fp16.argtypes = []
-    lib.tlsh_using_native_fp16.restype = ctypes.c_int
+    _bind("tlsh_using_native_fp16", [], required=True)
     _LIB = lib
     return lib
 
@@ -753,9 +433,11 @@ def _prepare_numpy_inputs(t, y, dy, y_dtype):
 
 
 def _prepare_half_inputs(t, y, dy):
-    use_double = isinstance(y, np.ndarray) and y.dtype == np.float64 and (dy is None or (isinstance(dy, np.ndarray) and dy.dtype == np.float64))
+    y_raw = np.asarray(y)
+    dy_raw = None if dy is None else np.asarray(dy)
+    use_double = (y_raw.dtype not in (np.float32, np.float16)) and (dy_raw is None or dy_raw.dtype not in (np.float32, np.float16))
     y_dtype = np.float64 if use_double else np.float32
-    t_arr, y_arr, dy_arr = _prepare_numpy_inputs(t, y, dy, y_dtype)
+    t_arr, y_arr, dy_arr = _prepare_numpy_inputs(t, y_raw, dy_raw, y_dtype)
     return t_arr, y_arr, dy_arr, use_double
 
 
@@ -1329,4 +1011,4 @@ class tlsdd:
         return frequency, power, cond
 
 
-__all__ = ["DD", "tlsf", "tls", "tlsdd", "trim_mantissa"]
+__all__ = ["DD", "tlsf", "tls", "tlsdd", "tlsh", "trim_mantissa"]

@@ -42,8 +42,12 @@ static bool lut_ensure(VkBitRevLutState* lut, VkBitRevLutKind kind) {
             }
             lut->npairs = cnt;
             lut->pairs_packed_u16 = true;
-            ok = vk_buf_create(lut->ctx, cnt * sizeof(uint32_t), VK_MEM_DEVICE_LOCAL, &lut->pairs_buf) &&
-                 vk_batch_upload_sync(&up, packed, vk_buf_slice(&lut->pairs_buf, 0, cnt * sizeof(uint32_t)), cnt * sizeof(uint32_t));
+            if (cnt == 0u) {
+                ok = true;
+            } else {
+                ok = vk_buf_create(lut->ctx, cnt * sizeof(uint32_t), VK_MEM_DEVICE_LOCAL, &lut->pairs_buf) &&
+                     vk_batch_upload_sync(&up, packed, vk_buf_slice(&lut->pairs_buf, 0, cnt * sizeof(uint32_t)), cnt * sizeof(uint32_t));
+            }
             free(packed);
         } else {
             uint32_t* host = (uint32_t*)malloc(N * sizeof(uint32_t));
@@ -62,8 +66,12 @@ static bool lut_ensure(VkBitRevLutState* lut, VkBitRevLutKind kind) {
             }
             lut->npairs = cnt;
             lut->pairs_packed_u16 = false;
-            ok = vk_buf_create(lut->ctx, 2 * cnt * sizeof(uint32_t), VK_MEM_DEVICE_LOCAL, &lut->pairs_buf) &&
-                 vk_batch_upload_sync(&up, host, vk_buf_slice(&lut->pairs_buf, 0, 2 * cnt * sizeof(uint32_t)), 2 * cnt * sizeof(uint32_t));
+            if (cnt == 0u) {
+                ok = true;
+            } else {
+                ok = vk_buf_create(lut->ctx, 2 * cnt * sizeof(uint32_t), VK_MEM_DEVICE_LOCAL, &lut->pairs_buf) &&
+                     vk_batch_upload_sync(&up, host, vk_buf_slice(&lut->pairs_buf, 0, 2 * cnt * sizeof(uint32_t)), 2 * cnt * sizeof(uint32_t));
+            }
             free(host);
         }
         vk_batch_destroy(&up);

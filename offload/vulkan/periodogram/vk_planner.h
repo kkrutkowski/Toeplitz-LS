@@ -393,7 +393,7 @@ static inline VkGpuPlanChoice vk_choose_gpu_periodogram_plan_ex(int Nf, int M, i
     if (forced == 0 && env_flat != 0 && !is_ihs && degree >= 2 && prec != VK_PREC_HALF && df > 0.0 && f0 >= 0.0) {
         double ratio = f0 / df;
         double m0_d = round(ratio);
-        if (m0_d >= 0.0 && m0_d <= 1e8 && fabs(ratio - m0_d) <= 1e-8 * fmax(1.0, fabs(m0_d))) {
+        if (m0_d >= 0.0 && m0_d <= 1e8 && fabs(ratio - m0_d) <= 1e-11 * fmax(1.0, fabs(m0_d))) {
             int m0 = (int)m0_d;
             uint64_t kmax_w = (uint64_t)(2 * degree) * ((uint64_t)m0 + (uint64_t)(Nf - 1));
             uint64_t kmax_y = (uint64_t)degree * ((uint64_t)m0 + (uint64_t)(Nf - 1));

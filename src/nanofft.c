@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <tls_internal.h>
 #include <tls_tuning.h>
 
 /* =========================================================================
@@ -224,9 +225,9 @@ NANOFFT_UNUSED static inline BREADTH_COMPUTE_VEC half_bvec(BREADTH_COMPUTE_VEC x
 #endif
 
 static inline uint32_t intlog2(uint32_t input) {
-    uint32_t output;
-    frexp(input >> 1, (int *)&output);
-    return output;
+    int exp_bits = 0;
+    frexp(input >> 1, &exp_bits);
+    return (uint32_t)exp_bits;
 }
 
 /* =========================================================================
@@ -326,23 +327,12 @@ static inline void pair_shuffle_1d(FLOAT *values, const rev_pair *pairs, uint32_
  * ------------------------------------------------------------------------- */
 
 #if COBRAVO_GATHER || COBRAVO_F32_GATHER
-/* In-tile reversal indices of every supported tile width, packed back to back.
- * Pure data derived from the fixed bit reversal, built by a constructor so no
- * transform can observe a half-initialised table. */
-static int cobravo_gather_idx[COBRAVO_IDX_LEN] __attribute__((aligned(64)));
-
+/* In-tile reversal indices of every supported tile width, packed back to back
+ * in tuning.c so all precision TUs share a single .bss allocation. */
 static inline int *cobravo_idx_table(uint32_t w) {
-    if (w > 5u) return cobravo_gather_idx + COBRAVO_W4_LEN + COBRAVO_W5_LEN;
-    if (w == 5u) return cobravo_gather_idx + COBRAVO_W4_LEN;
-    return cobravo_gather_idx;
-}
-
-__attribute__((constructor)) static void cobravo_build_idx_table(void) {
-    for (uint32_t w = 4u; w <= (uint32_t)LOG_BLOCK_WIDTH; ++w) {
-        int *tab = cobravo_idx_table(w);
-        const uint32_t tile = 1u << (2u * w);
-        for (uint32_t i = 0; i < tile; ++i) tab[i] = (int)reverse_bits(i, 2u * w);
-    }
+    if (w > 5u) return tls_cobravo_gather_idx + COBRAVO_W4_LEN + COBRAVO_W5_LEN;
+    if (w == 5u) return tls_cobravo_gather_idx + COBRAVO_W4_LEN;
+    return tls_cobravo_gather_idx;
 }
 #else
 NANOFFT_UNUSED static inline int *cobravo_idx_table(uint32_t w) {
@@ -541,16 +531,9 @@ inline static void bit_reverse_permutation_1d(FLOAT *values, uint32_t N, PLAN_T 
  * Breadth-wise bit-reverse permutation (with adapted COBRAVO)
  * ========================================================================= */
 
-static uint16_t bcobra_rev_idx[BCOBRA_IDX_LEN] __attribute__((aligned(64)));
-
 static inline const uint16_t *bcobra_idx_table(uint32_t w) {
-    if (w >= 4u) return bcobra_rev_idx + BCOBRA_W3_LEN;
-    return bcobra_rev_idx;
-}
-
-__attribute__((constructor)) static void bcobra_build_idx_table(void) {
-    for (uint32_t i = 0; i < BCOBRA_W3_LEN; ++i) bcobra_rev_idx[i] = (uint16_t)reverse_bits(i, 6u);
-    for (uint32_t i = 0; i < BCOBRA_W4_LEN; ++i) bcobra_rev_idx[BCOBRA_W3_LEN + i] = (uint16_t)reverse_bits(i, 8u);
+    if (w >= 4u) return tls_bcobra_rev_idx + BCOBRA_W3_LEN;
+    return tls_bcobra_rev_idx;
 }
 
 static inline void table_shuffle_breadth(BREADTH_VEC *real, BREADTH_VEC *imag, uint32_t log_n) {
@@ -1709,19 +1692,12 @@ static void generate_buffer_breadth(uint32_t N, FLOAT *real_buffer, FLOAT *imag_
  * ========================================================================= */
 
 PLAN_T *PREFIX(make_plan)(uint32_t N) {
-    if (!is_power_of_two(N)) {
-        fprintf(stderr, "Signal length must be a power of 2\n");
-        exit(EXIT_FAILURE);
-    }
-    /* The intra-vector tail loads two vectors per step, so anything shorter
-     * would read past the signal.  This also keeps N * sizeof(FLOAT) a
-     * multiple of NANOFFT_ALIGN, which aligned_alloc requires. */
-    if (N < 2u * (uint32_t)INTERNAL_VEC_LEN) {
-        fprintf(stderr, "Signal length must be at least %u (2 * the vector length)\n", 2u * (uint32_t)INTERNAL_VEC_LEN);
-        exit(EXIT_FAILURE);
+    if (!is_power_of_two((int)N) || N < 2u * (uint32_t)INTERNAL_VEC_LEN) {
+        return NULL;
     }
 
-    PLAN_T *plan = (PLAN_T *)nanofft_malloc(sizeof(PLAN_T));
+    PLAN_T *plan = (PLAN_T *)nanofft_calloc(1, sizeof(PLAN_T));
+    if (!plan) return NULL;
     plan->N = N;
     plan->is_breadth = 0;
     {
@@ -1750,11 +1726,21 @@ PLAN_T *PREFIX(make_plan)(uint32_t N) {
 
     plan->twiddle_real = (FLOAT *)nanofft_aligned_alloc(NANOFFT_ALIGN, align_up(N * sizeof(FLOAT)));
     plan->twiddle_imag = (FLOAT *)nanofft_aligned_alloc(NANOFFT_ALIGN, align_up(N * sizeof(FLOAT)));
+    if (!plan->twiddle_real || !plan->twiddle_imag) {
+        PREFIX(destroy_plan)(plan);
+        return NULL;
+    }
     generate_buffer(N, plan->twiddle_real, plan->twiddle_imag, plan->fuse, plan->fuse_order);
 
-    size_t cobra_size = 2u * BLOCK_ELEMS * sizeof(FLOAT);
-    plan->cobra_buffer_real = (FLOAT *)nanofft_aligned_alloc(NANOFFT_ALIGN, align_up(cobra_size));
-    plan->cobra_buffer_imag = (FLOAT *)nanofft_aligned_alloc(NANOFFT_ALIGN, align_up(cobra_size));
+    if (plan->permute == TLS_PERMUTE_COBRAVO) {
+        size_t cobra_size = 2u * BLOCK_ELEMS * sizeof(FLOAT);
+        plan->cobra_buffer_real = (FLOAT *)nanofft_aligned_alloc(NANOFFT_ALIGN, align_up(cobra_size));
+        plan->cobra_buffer_imag = (FLOAT *)nanofft_aligned_alloc(NANOFFT_ALIGN, align_up(cobra_size));
+        if (!plan->cobra_buffer_real || !plan->cobra_buffer_imag) {
+            PREFIX(destroy_plan)(plan);
+            return NULL;
+        }
+    }
     plan->bcobra_real = NULL;
     plan->bcobra_imag = NULL;
 #if defined(HALF)
@@ -1777,11 +1763,11 @@ PLAN_T *PREFIX(make_plan)(uint32_t N) {
 
 PLAN_T *PREFIX(make_plan_breadth)(uint32_t N) {
     if (!is_power_of_two((int)N) || N < 2u) {
-        fprintf(stderr, "Breadth signal length must be a power of 2 >= 2\n");
-        exit(EXIT_FAILURE);
+        return NULL;
     }
 
-    PLAN_T *plan = (PLAN_T *)nanofft_malloc(sizeof(PLAN_T));
+    PLAN_T *plan = (PLAN_T *)nanofft_calloc(1, sizeof(PLAN_T));
+    if (!plan) return NULL;
     plan->N = N;
     plan->is_breadth = 1;
     {
@@ -1805,6 +1791,10 @@ PLAN_T *PREFIX(make_plan_breadth)(uint32_t N) {
 
     plan->twiddle_real = (FLOAT *)nanofft_aligned_alloc(NANOFFT_ALIGN, align_up(N * sizeof(FLOAT)));
     plan->twiddle_imag = (FLOAT *)nanofft_aligned_alloc(NANOFFT_ALIGN, align_up(N * sizeof(FLOAT)));
+    if (!plan->twiddle_real || !plan->twiddle_imag) {
+        PREFIX(destroy_plan)(plan);
+        return NULL;
+    }
     generate_buffer_breadth(N, plan->twiddle_real, plan->twiddle_imag, plan->fuse, plan->fuse_order);
 
     plan->cobra_buffer_real = NULL;
@@ -1813,6 +1803,10 @@ PLAN_T *PREFIX(make_plan_breadth)(uint32_t N) {
         const size_t bcobra_size = 2u * BCOBRA_BLOCK_ELEMS * sizeof(BREADTH_VEC);
         plan->bcobra_real = (BREADTH_VEC *)nanofft_aligned_alloc(NANOFFT_ALIGN, align_up(bcobra_size));
         plan->bcobra_imag = (BREADTH_VEC *)nanofft_aligned_alloc(NANOFFT_ALIGN, align_up(bcobra_size));
+        if (!plan->bcobra_real || !plan->bcobra_imag) {
+            PREFIX(destroy_plan)(plan);
+            return NULL;
+        }
     } else {
         plan->bcobra_real = NULL;
         plan->bcobra_imag = NULL;

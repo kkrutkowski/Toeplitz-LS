@@ -3,6 +3,7 @@
 #endif
 
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -81,10 +82,12 @@ struct VkDeviceContext {
 
     vk_rwlock_t pipe_rwlock;
     VkShaderModule modules[VK_SHADER_COUNT];
-    DslEntry dsls[24];
+    DslEntry* dsls;
     size_t num_dsls;
-    PlEntry pls[64];
+    size_t cap_dsls;
+    PlEntry* pls;
     size_t num_pls;
+    size_t cap_pls;
     PipeCacheEntry* pipe_buckets; /* open-addressed power-of-2 hash table */
     size_t pipe_mask;
     size_t num_pipes;
@@ -400,7 +403,8 @@ static bool batch_prepare_dispatch(VkCmdBatch* b, const VkCompiledPipeline* pipe
 
 bool vk_batch_dispatch(VkCmdBatch* b, const VkCompiledPipeline* pipe, const VkBufferSlice* bindings, uint32_t num_bindings, const void* push_data,
                        uint32_t push_bytes, uint32_t gx, uint32_t gy, uint32_t gz) {
-    if (!pipe || gx == 0 || gy == 0 || gz == 0) return true;
+    if (!pipe) return false;
+    if (gx == 0 || gy == 0 || gz == 0) return true;
     if (!batch_prepare_dispatch(b, pipe, bindings, num_bindings, push_data, push_bytes)) return false;
     vkCmdDispatch(b->cmd_buf, gx, gy, gz);
     return true;
@@ -492,8 +496,10 @@ static void save_pipe_cache(VkDeviceContext* ctx) {
     if (!blob) return;
     if (vkGetPipelineCacheData(ctx->device, ctx->pipeline_cache, &sz, blob) == VK_SUCCESS) {
         mkdir_p_parent_ctx(ctx->pipeline_cache_path);
-        char tmp[560];
-        snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", ctx->pipeline_cache_path, vk_os_getpid());
+        static _Atomic uint64_t g_pipe_tmp_seq = 0;
+        uint64_t seq = atomic_fetch_add_explicit(&g_pipe_tmp_seq, 1u, memory_order_relaxed);
+        char tmp[592];
+        snprintf(tmp, sizeof(tmp), "%s.tmp.%ld.%llu", ctx->pipeline_cache_path, vk_os_getpid(), (unsigned long long)seq);
         FILE* fp = fopen(tmp, "wb");
         if (fp) {
             fwrite(blob, 1, sz, fp);
@@ -532,8 +538,11 @@ static VkDeviceContext* create_vk_context(int device_id, char* err_out, size_t e
     qci.queueCount = nq;
     qci.pQueuePriorities = prio;
 
-    const char* exts[8];
+    const char* exts[12];
     uint32_t nexts = 0;
+    if (has_dev_ext(ctx->desc.phys_dev, "VK_KHR_portability_subset")) {
+        exts[nexts++] = "VK_KHR_portability_subset";
+    }
 
     VkPhysicalDeviceFeatures2 f2 = {0};
     f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
@@ -625,7 +634,14 @@ static VkDeviceContext* create_vk_context(int device_id, char* err_out, size_t e
 
     resolve_pipe_cache_path(&ctx->cfg, ctx->pipeline_cache_path, sizeof(ctx->pipeline_cache_path));
     load_pipe_cache(ctx);
-    vk_buf_create(ctx, 64, VK_MEM_DEVICE_LOCAL, &ctx->dummy_buf);
+    if (!vk_buf_create(ctx, 64, VK_MEM_DEVICE_LOCAL, &ctx->dummy_buf)) {
+        if (err_out && err_cap > 0) {
+            snprintf(err_out, err_cap, "vk_buf_create failed for Vulkan dummy buffer on '%s'", ctx->desc.name);
+        }
+        free(ctx->pipe_buckets);
+        free(ctx);
+        return nullptr;
+    }
     return ctx;
 }
 
@@ -755,11 +771,16 @@ static VkDescriptorSetLayout get_or_create_dsl_unlocked(VkDeviceContext* ctx, ui
     }
     ci.bindingCount = n;
     ci.pBindings = (n > 0) ? binds : nullptr;
+    if (ctx->num_dsls == ctx->cap_dsls) {
+        size_t ncap = (ctx->cap_dsls == 0u) ? 24u : (ctx->cap_dsls * 2u);
+        DslEntry* nd = (DslEntry*)realloc(ctx->dsls, ncap * sizeof(*nd));
+        if (!nd) return VK_NULL_HANDLE;
+        ctx->dsls = nd;
+        ctx->cap_dsls = ncap;
+    }
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
     if (vkCreateDescriptorSetLayout(ctx->device, &ci, nullptr, &dsl) != VK_SUCCESS) return VK_NULL_HANDLE;
-    if (ctx->num_dsls < 24) {
-        ctx->dsls[ctx->num_dsls++] = (DslEntry){nb, dsl};
-    }
+    ctx->dsls[ctx->num_dsls++] = (DslEntry){nb, dsl};
     return dsl;
 }
 
@@ -768,7 +789,15 @@ static VkPipelineLayout get_or_create_pl_unlocked(VkDeviceContext* ctx, uint32_t
     for (size_t i = 0; i < ctx->num_pls; ++i) {
         if (ctx->pls[i].key == key) return ctx->pls[i].layout;
     }
+    if (ctx->num_pls == ctx->cap_pls) {
+        size_t ncap = (ctx->cap_pls == 0u) ? 64u : (ctx->cap_pls * 2u);
+        PlEntry* np = (PlEntry*)realloc(ctx->pls, ncap * sizeof(*np));
+        if (!np) return VK_NULL_HANDLE;
+        ctx->pls = np;
+        ctx->cap_pls = ncap;
+    }
     VkDescriptorSetLayout dsl = get_or_create_dsl_unlocked(ctx, nb);
+    if (nb > 0 && dsl == VK_NULL_HANDLE) return VK_NULL_HANDLE;
     VkPushConstantRange pcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, pcb};
     VkPipelineLayoutCreateInfo ci = {0};
     ci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
@@ -778,9 +807,7 @@ static VkPipelineLayout get_or_create_pl_unlocked(VkDeviceContext* ctx, uint32_t
     ci.pPushConstantRanges = (pcb > 0) ? &pcr : nullptr;
     VkPipelineLayout pl = VK_NULL_HANDLE;
     if (vkCreatePipelineLayout(ctx->device, &ci, nullptr, &pl) != VK_SUCCESS) return VK_NULL_HANDLE;
-    if (ctx->num_pls < 64) {
-        ctx->pls[ctx->num_pls++] = (PlEntry){key, pl};
-    }
+    ctx->pls[ctx->num_pls++] = (PlEntry){key, pl};
     return pl;
 }
 

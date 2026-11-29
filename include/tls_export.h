@@ -20,20 +20,34 @@
 
 #if defined(_WIN32) || defined(__CYGWIN__)
 #    if defined(TLS_BUILD_SHARED)
-#        define TLS_API __declspec(dllexport)
+#        define TLS_PY_API __declspec(dllexport)
+#        if defined(TLS_WHEEL_EXPORTS)
+#            define TLS_API
+#        else
+#            define TLS_API __declspec(dllexport)
+#        endif
 #    elif defined(TLS_USE_SHARED)
 #        define TLS_API __declspec(dllimport)
+#        define TLS_PY_API TLS_API
 #    else
 #        define TLS_API
+#        define TLS_PY_API
 #    endif
 #elif defined(__GNUC__) || defined(__clang__)
 #    if defined(TLS_BUILD_SHARED)
-#        define TLS_API __attribute__((visibility("default")))
+#        define TLS_PY_API __attribute__((visibility("default")))
+#        if defined(TLS_WHEEL_EXPORTS)
+#            define TLS_API
+#        else
+#            define TLS_API __attribute__((visibility("default")))
+#        endif
 #    else
 #        define TLS_API
+#        define TLS_PY_API
 #    endif
 #else
 #    define TLS_API
+#    define TLS_PY_API
 #endif
 
 #endif /* TLS_EXPORT_H */

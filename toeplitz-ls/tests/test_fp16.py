@@ -142,3 +142,18 @@ class TestFP16IHS:
         assert freqs.dtype == np.float64
         assert p_auto.dtype == np.float32
         assert abs(freqs[int(np.argmax(p_auto))] - f_true) < 0.02
+
+    def test_tlsh_exports_and_python_float_list_precision(self):
+        from toeplitz_ls import _fastchi2
+
+        assert "tlsh" in _fastchi2.__all__
+        t = [0.1 * i for i in range(64)]
+        y = [100000.0 + 0.01 * np.sin(i) for i in range(64)]
+        dy = [1.0] * 64
+        t_arr, y_arr, dy_arr, use_double = _fastchi2._prepare_half_inputs(t, y, dy)
+        assert use_double is True
+        assert y_arr.dtype == np.float64
+        assert dy_arr.dtype == np.float64
+        _, y_f32, _, use_double_f32 = _fastchi2._prepare_half_inputs(t, np.asarray(y, dtype=np.float32), np.asarray(dy, dtype=np.float32))
+        assert use_double_f32 is False
+        assert y_f32.dtype == np.float32

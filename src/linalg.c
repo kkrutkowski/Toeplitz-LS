@@ -164,6 +164,7 @@ static inline int TLS(svd_max_sweeps)(void) {
  * ========================================================================= */
 LINALG_STORE_VEC TLS(solve_ldlt)(size_t n, const LINALG_STORE_VEC *restrict A, const LINALG_STORE_VEC *restrict b, LINALG_STORE_VEC *restrict x,
                                  LINALG_STORE_VEC *restrict L, LINALG_STORE_VEC *restrict D, LINALG_STORE_VEC *restrict y, LINALG_STORE_VEC *restrict z) {
+    if (n == 0) return L_TO_STORE(VCONST(0.0));
     for (size_t i = 0; i < n; i++) {
         size_t i_row_offset = i * n;
         for (size_t j = 0; j < i; j++) {
@@ -234,6 +235,7 @@ LINALG_STORE_VEC TLS(solve_svd)(size_t n, const LINALG_STORE_VEC *restrict A, co
                                 LINALG_STORE_VEC *restrict Q, LINALG_STORE_VEC *restrict S, LINALG_STORE_VEC *restrict D, LINALG_STORE_VEC *restrict y,
                                 LINALG_STORE_VEC max_cond) {
     const LINALG_STORE_VEC s_zero = L_TO_STORE(VCONST(0.0));
+    if (n == 0) return s_zero;
     const LINALG_STORE_VEC s_one = L_TO_STORE(VCONST(1.0));
     for (size_t i = 0; i < n * n; i++) {
         S[i] = A[i];
@@ -423,6 +425,7 @@ LINALG_STORE_VEC TLS(solve_levinson)(size_t n, const LINALG_STORE_VEC *restrict 
 
     const LINALG_VEC one = VCONST(1.0);
     const LINALG_VEC zero = VCONST(0.0);
+    if (n == 0) return L_TO_STORE(zero);
     LINALG_VEC E = L_LOAD(&R_r[0]);
     LINALG_VEC inv_E = LDIV(one, E);
     LINALG_VEC y0r = L_LOAD(&y_r[0]);
@@ -555,6 +558,7 @@ LINALG_STORE_VEC TLS(solve_bareiss)(size_t n, const LINALG_STORE_VEC *restrict R
     const LINALG_VEC one = VCONST(1.0);
     const LINALG_VEC zero = VCONST(0.0);
     const LINALG_STORE_VEC s_zero = L_TO_STORE(zero);
+    if (n == 0) return s_zero;
     LINALG_VEC cond_num = VCAST((double)n);
     LINALG_VEC cond_den = one;
 
@@ -661,6 +665,7 @@ LINALG_STORE_VEC TLS(solve_zohar)(size_t n, const LINALG_STORE_VEC *restrict R_r
                                   LINALG_STORE_VEC *restrict e_hat_prev_i) {
     const LINALG_VEC one = VCONST(1.0);
     const LINALG_VEC zero = VCONST(0.0);
+    if (n == 0) return L_TO_STORE(zero);
     LINALG_VEC inv_R0 = LDIV(one, L_LOAD(&R_r[0]));
 
     LINALG_VEC y0r = L_LOAD(&y_r[0]);

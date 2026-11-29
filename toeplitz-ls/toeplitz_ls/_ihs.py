@@ -86,6 +86,11 @@ def _raw_neff(dy):
     The IHS warning uses the same raw-weight Neff as the FastChi2/TLS path;
     the NLL itself uses a different Neff built from the weighted y residuals.
     """
+    if isinstance(dy, list) and dy and type(dy[0]).__module__.startswith("mpmath"):
+        inv_var = [dy_i ** (-2) for dy_i in dy]
+        s1 = sum(inv_var)
+        s2 = sum(val * val for val in inv_var)
+        return float(s1 * s1 / s2)
     w = 1.0 / np.asarray(dy, dtype=np.float64) ** 2
     return float(w.sum() ** 2 / np.sum(w * w))
 

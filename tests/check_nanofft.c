@@ -468,27 +468,15 @@ static void check_fft_order(void) {
 }
 
 /* make_plan() must reject a grid shorter than two vectors (the intra-vector
- * tail loads two per step) instead of reading past the signal.  The expected
- * exit() runs in a child so the checks survive it. */
-static int child_rejects(uint32_t n) {
-    fflush(stdout);
-    const pid_t pid = fork();
-    CHECK(pid >= 0, "fork failed");
-    if (pid == 0) {
-        if (!freopen("/dev/null", "w", stderr)) _exit(2);
-        (void)nanofftf_make_plan(n);
-        _exit(0); /* only reached if the unsupported grid was accepted */
-    }
-    int status = 0;
-    if (pid > 0) waitpid(pid, &status, 0);
-    return WIFEXITED(status) && WEXITSTATUS(status) == EXIT_FAILURE;
-}
-
+ * tail loads two per step) by returning NULL instead of reading past the
+ * signal or aborting the process. */
 static void check_min_grid(void) {
     const uint32_t min_f = 2u * (uint32_t)VECF_LEN;
     const uint32_t min_d = 2u * (uint32_t)VEC_LEN;
-    CHECK(child_rejects(min_f / 2), "float make_plan accepted n=%u (< %u)", min_f / 2, min_f);
-    CHECK(child_rejects(min_d / 2), "double make_plan accepted n=%u (< %u)", min_d / 2, min_d);
+    CHECK(nanofftf_make_plan(0) == NULL, "float make_plan accepted n=0");
+    CHECK(nanofft_make_plan(0) == NULL, "double make_plan accepted n=0");
+    CHECK(nanofftf_make_plan(min_f / 2) == NULL, "float make_plan accepted n=%u (< %u)", min_f / 2, min_f);
+    CHECK(nanofft_make_plan(min_d / 2) == NULL, "double make_plan accepted n=%u (< %u)", min_d / 2, min_d);
 
     /* the smallest accepted float grid must still match the naive DFT */
     const uint32_t n = min_f;

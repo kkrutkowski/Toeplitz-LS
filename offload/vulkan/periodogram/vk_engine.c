@@ -13,8 +13,6 @@
 #include "periodogram/vk_subgrid.h"
 
 static _Thread_local char g_tls_vk_last_err[512] = "";
-static _Thread_local VkHostFastChi2Data g_tls_fc2_host = {0};
-static _Thread_local VkHostIhsData g_tls_ihs_host = {0};
 
 static void set_last_error(const char* msg) {
     if (!msg) {
@@ -25,6 +23,78 @@ static void set_last_error(const char* msg) {
 }
 
 static void clear_last_error(void) { g_tls_vk_last_err[0] = '\0'; }
+
+typedef struct VkHostTlsBufs {
+    VkHostFastChi2Data fc2;
+    VkHostIhsData ihs;
+} VkHostTlsBufs;
+
+#if defined(_WIN32)
+static void WINAPI host_tls_cleanup(PVOID ptr) {
+    VkHostTlsBufs* b = (VkHostTlsBufs*)ptr;
+    if (!b) return;
+    vk_host_fc2_free(&b->fc2);
+    vk_host_ihs_free(&b->ihs);
+    free(b);
+}
+
+static DWORD g_host_fls_idx = FLS_OUT_OF_INDEXES;
+static vk_once_t g_host_tls_once = VK_ONCE_INIT;
+static void init_host_tls_key(void) { g_host_fls_idx = FlsAlloc(host_tls_cleanup); }
+
+static VkHostTlsBufs* get_host_tls_bufs(void) {
+    vk_call_once(&g_host_tls_once, init_host_tls_key);
+    if (g_host_fls_idx == FLS_OUT_OF_INDEXES) return nullptr;
+    VkHostTlsBufs* b = (VkHostTlsBufs*)FlsGetValue(g_host_fls_idx);
+    if (!b) {
+        b = (VkHostTlsBufs*)calloc(1, sizeof(*b));
+        if (!b) return nullptr;
+        if (!FlsSetValue(g_host_fls_idx, b)) {
+            free(b);
+            return nullptr;
+        }
+    }
+    return b;
+}
+#else
+static void host_tls_cleanup(void* ptr) {
+    VkHostTlsBufs* b = (VkHostTlsBufs*)ptr;
+    if (!b) return;
+    vk_host_fc2_free(&b->fc2);
+    vk_host_ihs_free(&b->ihs);
+    free(b);
+}
+
+static pthread_key_t g_host_tls_key;
+static vk_once_t g_host_tls_once = VK_ONCE_INIT;
+static void init_host_tls_key(void) { (void)pthread_key_create(&g_host_tls_key, host_tls_cleanup); }
+
+static VkHostTlsBufs* get_host_tls_bufs(void) {
+    vk_call_once(&g_host_tls_once, init_host_tls_key);
+    VkHostTlsBufs* b = (VkHostTlsBufs*)pthread_getspecific(g_host_tls_key);
+    if (!b) {
+        b = (VkHostTlsBufs*)calloc(1, sizeof(*b));
+        if (!b) return nullptr;
+        if (pthread_setspecific(g_host_tls_key, b) != 0) {
+            free(b);
+            return nullptr;
+        }
+    }
+    return b;
+}
+#endif
+
+static void set_preprocess_error(int st) {
+    if (st == TLS_VK_ERR_ARGUMENT) {
+        set_last_error("Invalid input array: non-finite t/y/dy or non-positive dy");
+    } else if (st == TLS_VK_ERR_DEGENERATE) {
+        set_last_error("Degenerate input: zero total weight or zero signal variance");
+    } else if (st == TLS_VK_ERR_ALLOC) {
+        set_last_error("Host preprocessing buffer allocation failed");
+    } else if (st != TLS_VK_OK) {
+        set_last_error("Host preprocessing failed");
+    }
+}
 
 /* ============================================================================
  * Growable Vulkan Buffer Slab
@@ -134,13 +204,23 @@ static void slot_enforce_budget(VkStreamSlot* s, size_t slot_budget, size_t need
     }
 }
 
-static VkNufft1Plan* slot_get_or_create_plan_ex(VkStreamSlot* s, vk_mutex_t* plan_create_mtx, size_t slot_budget, VkPrecKind prec, int M_hint, int N_block,
-                                                int w, size_t plan_max_bs, size_t min_bs, VkPswfMode mode, bool geo_fp16) {
+static size_t slot_find_plan_idx(const VkStreamSlot* s, VkPrecKind prec, int N_block, size_t min_bs, VkPswfMode mode, bool geo_fp16) {
+    for (size_t i = 0; i < s->plan_count; ++i) {
+        const VkPlanCacheEntry* e = &s->plans[i];
+        if (e->prec == prec && e->N_block == N_block && e->mode == mode && e->geo_fp16 == geo_fp16 && e->plan.max_bs >= min_bs) {
+            return i;
+        }
+    }
+    return SIZE_MAX;
+}
+
+static size_t slot_get_or_create_plan_idx(VkStreamSlot* s, vk_mutex_t* plan_create_mtx, size_t slot_budget, VkPrecKind prec, int M_hint, int N_block, int w,
+                                          size_t plan_max_bs, size_t min_bs, VkPswfMode mode, bool geo_fp16) {
     size_t replace_idx = SIZE_MAX;
     for (size_t i = 0; i < s->plan_count; ++i) {
         VkPlanCacheEntry* e = &s->plans[i];
         if (e->prec == prec && e->N_block == N_block && e->mode == mode && e->geo_fp16 == geo_fp16) {
-            if (e->plan.max_bs >= min_bs) return &e->plan;
+            if (e->plan.max_bs >= min_bs) return i;
             replace_idx = i;
             break;
         }
@@ -165,7 +245,7 @@ static VkNufft1Plan* slot_get_or_create_plan_ex(VkStreamSlot* s, vk_mutex_t* pla
     if (s->plan_count == s->plan_cap) {
         size_t nc = (s->plan_cap == 0u) ? 8u : (s->plan_cap * 2u);
         VkPlanCacheEntry* np = (VkPlanCacheEntry*)realloc(s->plans, nc * sizeof(VkPlanCacheEntry));
-        if (!np) return nullptr;
+        if (!np) return SIZE_MAX;
         s->plans = np;
         s->plan_cap = nc;
     }
@@ -173,11 +253,12 @@ static VkNufft1Plan* slot_get_or_create_plan_ex(VkStreamSlot* s, vk_mutex_t* pla
     vk_mutex_lock(plan_create_mtx);
     VkNufft1LaunchConfig cfg = vk_nufft1_launch_config_default();
     cfg.use_geo_scale_fp16 = geo_fp16;
-    VkPlanCacheEntry* e = &s->plans[s->plan_count];
+    size_t idx = s->plan_count;
+    VkPlanCacheEntry* e = &s->plans[idx];
     memset(e, 0, sizeof(*e));
     bool ok = vk_nufft1_plan_init(&e->plan, s->ctx, prec, +1, init_M, N_block, w, mode, plan_max_bs, &cfg);
     vk_mutex_unlock(plan_create_mtx);
-    if (!ok) return nullptr;
+    if (!ok) return SIZE_MAX;
 
     e->prec = prec;
     e->N_block = N_block;
@@ -186,12 +267,13 @@ static VkNufft1Plan* slot_get_or_create_plan_ex(VkStreamSlot* s, vk_mutex_t* pla
     e->est_bytes = est_bytes;
     s->plan_count++;
     s->cached_plan_bytes += est_bytes;
-    return &e->plan;
+    return idx;
 }
 
 static VkNufft1Plan* slot_get_or_create_plan(VkStreamSlot* s, vk_mutex_t* plan_create_mtx, size_t slot_budget, VkPrecKind prec, int M_hint, int N_block, int w,
                                              size_t plan_max_bs, VkPswfMode mode, bool geo_fp16) {
-    return slot_get_or_create_plan_ex(s, plan_create_mtx, slot_budget, prec, M_hint, N_block, w, plan_max_bs, 1u, mode, geo_fp16);
+    size_t idx = slot_get_or_create_plan_idx(s, plan_create_mtx, slot_budget, prec, M_hint, N_block, w, plan_max_bs, 1u, mode, geo_fp16);
+    return (idx != SIZE_MAX) ? &s->plans[idx].plan : nullptr;
 }
 
 /* ============================================================================
@@ -477,9 +559,19 @@ static int execute_fastchi2_common(VkPrecKind prec, const double* t, const float
         return TLS_VK_ERR_ALLOC;
     }
 
+    VkHostTlsBufs* tls_host = get_host_tls_bufs();
+    if (!tls_host) {
+        set_last_error("Host TLS buffer allocation failed");
+        return TLS_VK_ERR_ALLOC;
+    }
+    VkHostFastChi2Data* fc2_host = &tls_host->fc2;
+
     /* Lock-free CPU preprocessing on calling thread */
-    st = vk_preprocess_fastchi2(prec, t, y_f, y_d, dy_f, dy_d, M, degree, choice.nfft, &g_tls_fc2_host);
-    if (st != TLS_VK_OK) return st;
+    st = vk_preprocess_fastchi2(prec, t, y_f, y_d, dy_f, dy_d, M, degree, choice.nfft, fc2_host);
+    if (st != TLS_VK_OK) {
+        set_preprocess_error(st);
+        return st;
+    }
 
     int slot_idx = rt_acquire_slot(rt);
     VkStreamSlot* slot = &rt->slots[slot_idx];
@@ -517,30 +609,31 @@ static int execute_fastchi2_common(VkPrecKind prec, const double* t, const float
     VkNufft1Plan* plan_y = nullptr;
     if (choice.use_flat) {
         size_t bs_w = (choice.flat_N_w == choice.flat_N_y) ? 2u : 1u;
-        if (!slot_get_or_create_plan_ex(slot, &rt->plan_create_mtx, rt->slot_mem_budget, prec, M, choice.flat_N_w, choice.w, bs_w, bs_w, mode, false) ||
-            (choice.flat_N_y != choice.flat_N_w &&
-             !slot_get_or_create_plan_ex(slot, &rt->plan_create_mtx, rt->slot_mem_budget, prec, M, choice.flat_N_y, choice.w, 1u, 1u, mode, false))) {
-            rt_evict_idle_slots(rt, slot);
-            if (!slot_get_or_create_plan_ex(slot, &rt->plan_create_mtx, rt->slot_mem_budget, prec, M, choice.flat_N_w, choice.w, bs_w, bs_w, mode, false) ||
-                (choice.flat_N_y != choice.flat_N_w &&
-                 !slot_get_or_create_plan_ex(slot, &rt->plan_create_mtx, rt->slot_mem_budget, prec, M, choice.flat_N_y, choice.w, 1u, 1u, mode, false))) {
-                set_last_error("Failed to create or resize Vulkan flat NuFFT-1 plans");
-                ret = TLS_VK_ERR_ALLOC;
-                goto cleanup;
+        size_t idx_w = SIZE_MAX, idx_y = SIZE_MAX;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            idx_w = slot_get_or_create_plan_idx(slot, &rt->plan_create_mtx, rt->slot_mem_budget, prec, M, choice.flat_N_w, choice.w, bs_w, bs_w, mode, false);
+            if (idx_w != SIZE_MAX) {
+                if (choice.flat_N_y != choice.flat_N_w) {
+                    (void)slot_get_or_create_plan_idx(slot, &rt->plan_create_mtx, rt->slot_mem_budget, prec, M, choice.flat_N_y, choice.w, 1u, 1u, mode, false);
+                    /* Re-locate both by index in case s->plans reallocated or evicted earlier entries */
+                    idx_w = slot_find_plan_idx(slot, prec, choice.flat_N_w, bs_w, mode, false);
+                    idx_y = slot_find_plan_idx(slot, prec, choice.flat_N_y, 1u, mode, false);
+                } else {
+                    idx_y = idx_w;
+                }
             }
+            if (idx_w != SIZE_MAX && idx_y != SIZE_MAX && vk_nufft1_ensure_point_capacity(&slot->plans[idx_w].plan, M) &&
+                (idx_y == idx_w || vk_nufft1_ensure_point_capacity(&slot->plans[idx_y].plan, M))) {
+                plan = &slot->plans[idx_w].plan;
+                plan_y = &slot->plans[idx_y].plan;
+                break;
+            }
+            if (attempt == 0) rt_evict_idle_slots(rt, slot);
         }
-        /* Re-resolve after any s->plans realloc or eviction above */
-        plan = slot_get_or_create_plan_ex(slot, &rt->plan_create_mtx, rt->slot_mem_budget, prec, M, choice.flat_N_w, choice.w, bs_w, bs_w, mode, false);
-        plan_y = slot_get_or_create_plan_ex(slot, &rt->plan_create_mtx, rt->slot_mem_budget, prec, M, choice.flat_N_y, choice.w, 1u, 1u, mode, false);
-        if (!plan || !plan_y || !vk_nufft1_ensure_point_capacity(plan, M) || (plan_y != plan && !vk_nufft1_ensure_point_capacity(plan_y, M))) {
-            rt_evict_idle_slots(rt, slot);
-            plan = slot_get_or_create_plan_ex(slot, &rt->plan_create_mtx, rt->slot_mem_budget, prec, M, choice.flat_N_w, choice.w, bs_w, bs_w, mode, false);
-            plan_y = slot_get_or_create_plan_ex(slot, &rt->plan_create_mtx, rt->slot_mem_budget, prec, M, choice.flat_N_y, choice.w, 1u, 1u, mode, false);
-            if (!plan || !plan_y || !vk_nufft1_ensure_point_capacity(plan, M) || (plan_y != plan && !vk_nufft1_ensure_point_capacity(plan_y, M))) {
-                set_last_error("Failed to create or resize Vulkan flat NuFFT-1 plans");
-                ret = TLS_VK_ERR_ALLOC;
-                goto cleanup;
-            }
+        if (!plan || !plan_y) {
+            set_last_error("Failed to create or resize Vulkan flat NuFFT-1 plans");
+            ret = TLS_VK_ERR_ALLOC;
+            goto cleanup;
         }
     } else {
         plan = slot_get_or_create_plan(slot, &rt->plan_create_mtx, rt->slot_mem_budget, prec, M, choice.N_block, choice.w, choice.plan_max_bs, mode, false);
@@ -560,9 +653,9 @@ static int execute_fastchi2_common(VkPrecKind prec, const double* t, const float
 
     /* Pack (x, w, yw) directly into UMA d_in (zero-copy) or mapped upload slab -> single H2D copy */
     uint8_t* h_in_ptr = (uint8_t*)(uma_up ? slot->d_in.buf.mapped : slot->h_in.buf.mapped);
-    memcpy(h_in_ptr, g_tls_fc2_host.x, xbytes);
-    memcpy(h_in_ptr + off_w, g_tls_fc2_host.w, wbytes);
-    memcpy(h_in_ptr + off_yw, g_tls_fc2_host.yw, wbytes);
+    memcpy(h_in_ptr, fc2_host->x, xbytes);
+    memcpy(h_in_ptr + off_w, fc2_host->w, wbytes);
+    memcpy(h_in_ptr + off_yw, fc2_host->yw, wbytes);
 
     VkBufferSlice d_in_s = vk_buf_slice(&slot->d_in.buf, 0, in_bytes);
     VkBufferSlice d_x_s = vk_buf_slice(&slot->d_in.buf, 0, xbytes);
@@ -635,8 +728,8 @@ static int execute_fastchi2_common(VkPrecKind prec, const double* t, const float
         vk_batch_barrier_c2c(&slot->batch);
 
         VkFastChi2SolveParams sp = {
-            degree,   M,    Nf,   choice.nfft,           plan->log_nfft,         choice.flat_nout_w,      choice.flat_m0,         0,
-            1,        mode, norm, g_tls_fc2_host.ws_fft, g_tls_fc2_host.yws_fft, g_tls_fc2_host.chi2_ref, g_tls_fc2_host.b_param, g_tls_fc2_host.cyb,
+            degree,   M,    Nf,   choice.nfft,      plan->log_nfft,    choice.flat_nout_w, choice.flat_m0,    0,
+            1,        mode, norm, fc2_host->ws_fft, fc2_host->yws_fft, fc2_host->chi2_ref, fc2_host->b_param, fc2_host->cyb,
             solve_wg, true,
         };
         if (!vk_record_fastchi2_solve(rt->ctx, &slot->batch, prec, df_vk, d_trig_s, (VkBufferSlice){0}, (VkBufferSlice){0}, d_scr_s, d_pow_s, d_cnd_s, has_cond,
@@ -645,11 +738,10 @@ static int execute_fastchi2_common(VkPrecKind prec, const double* t, const float
             goto cleanup;
         }
     } else {
-        if (is_half) {
-            if (!vk_nufft1_record_set_output_scale(plan, &slot->batch, g_tls_fc2_host.row_scale)) {
-                ret = TLS_VK_ERR_RUNTIME;
-                goto cleanup;
-            }
+        double target_scale = is_half ? fc2_host->row_scale : 1.0;
+        if (!vk_nufft1_record_set_output_scale(plan, &slot->batch, target_scale)) {
+            ret = TLS_VK_ERR_RUNTIME;
+            goto cleanup;
         }
 
         VkBufferSlice d_phi = is_half ? (VkBufferSlice){0} : vk_nufft1_get_slot_phi_hat(plan, &slot->batch);
@@ -691,24 +783,9 @@ static int execute_fastchi2_common(VkPrecKind prec, const double* t, const float
             vk_batch_barrier_c2c(&slot->batch);
 
             VkFastChi2SolveParams sp = {
-                degree,
-                M,
-                Nf,
-                choice.nfft,
-                plan->log_nfft,
-                choice.nout,
-                plan->output_shift,
-                b_start,
-                b_cnt,
-                mode,
-                norm,
-                g_tls_fc2_host.ws_fft,
-                g_tls_fc2_host.yws_fft,
-                g_tls_fc2_host.chi2_ref,
-                g_tls_fc2_host.b_param,
-                g_tls_fc2_host.cyb,
-                solve_wg,
-                false,
+                degree,   M,     Nf,   choice.nfft,      plan->log_nfft,    choice.nout,        plan->output_shift, b_start,
+                b_cnt,    mode,  norm, fc2_host->ws_fft, fc2_host->yws_fft, fc2_host->chi2_ref, fc2_host->b_param,  fc2_host->cyb,
+                solve_wg, false,
             };
             if (!vk_record_fastchi2_solve(rt->ctx, &slot->batch, prec, df_vk, d_trig_s, d_phi, d_dec, d_scr_s, d_pow_s, d_cnd_s, has_cond, !is_half, &sp)) {
                 ret = TLS_VK_ERR_RUNTIME;
@@ -792,8 +869,18 @@ static int execute_ihs_common(VkPrecKind prec, const double* t, const float* y_f
         return TLS_VK_ERR_ALLOC;
     }
 
-    st = vk_preprocess_ihs(prec, t, y_f, y_d, dy_f, dy_d, M, choice.nfft, &g_tls_ihs_host);
-    if (st != TLS_VK_OK) return st;
+    VkHostTlsBufs* tls_host = get_host_tls_bufs();
+    if (!tls_host) {
+        set_last_error("Host TLS buffer allocation failed");
+        return TLS_VK_ERR_ALLOC;
+    }
+    VkHostIhsData* ihs_host = &tls_host->ihs;
+
+    st = vk_preprocess_ihs(prec, t, y_f, y_d, dy_f, dy_d, M, choice.nfft, ihs_host);
+    if (st != TLS_VK_OK) {
+        set_preprocess_error(st);
+        return st;
+    }
 
     int slot_idx = rt_acquire_slot(rt);
     VkStreamSlot* slot = &rt->slots[slot_idx];
@@ -837,8 +924,8 @@ static int execute_ihs_common(VkPrecKind prec, const double* t, const float* y_f
     const bool uma_dn = (slot->d_power.kind == VK_MEM_UMA_READBACK);
 
     uint8_t* h_in_ptr = (uint8_t*)(uma_up ? slot->d_in.buf.mapped : slot->h_in.buf.mapped);
-    memcpy(h_in_ptr, g_tls_ihs_host.x, xbytes);
-    memcpy(h_in_ptr + off_wy, g_tls_ihs_host.wy, wbytes);
+    memcpy(h_in_ptr, ihs_host->x, xbytes);
+    memcpy(h_in_ptr + off_wy, ihs_host->wy, wbytes);
 
     VkBufferSlice d_in_s = vk_buf_slice(&slot->d_in.buf, 0, in_bytes);
     VkBufferSlice d_x_s = vk_buf_slice(&slot->d_in.buf, 0, xbytes);
@@ -861,6 +948,10 @@ static int execute_ihs_common(VkPrecKind prec, const double* t, const float* y_f
         vk_batch_copy(&slot->batch, vk_buf_slice(&slot->h_in.buf, 0, in_bytes), d_in_s, in_bytes);
         vk_batch_barrier_t2c(&slot->batch);
     }
+    if (!vk_nufft1_record_set_output_scale(plan, &slot->batch, 1.0)) {
+        ret = TLS_VK_ERR_RUNTIME;
+        goto cleanup;
+    }
     if (degree == 1) {
         if (!vk_nufft1_record_set_points(plan, &slot->batch, d_x_s, M, df, 1)) {
             ret = TLS_VK_ERR_RUNTIME;
@@ -879,20 +970,8 @@ static int execute_ihs_common(VkPrecKind prec, const double* t, const float* y_f
         int b_cnt = (choice.B_total - b_start < choice.B_chunk) ? (choice.B_total - b_start) : choice.B_chunk;
 
         VkIhsSolveParams sp = {
-            degree,
-            Nf,
-            choice.nfft,
-            plan->log_nfft,
-            choice.nout,
-            plan->output_shift,
-            b_start,
-            b_cnt,
-            mode,
-            norm,
-            g_tls_ihs_host.standard_scale,
-            g_tls_ihs_host.nll_scale,
-            g_tls_ihs_host.norm_neff,
-            solve_wg,
+            degree, Nf,   choice.nfft, plan->log_nfft,           choice.nout,         plan->output_shift,  b_start,
+            b_cnt,  mode, norm,        ihs_host->standard_scale, ihs_host->nll_scale, ihs_host->norm_neff, solve_wg,
         };
 
         if (degree == 1) {

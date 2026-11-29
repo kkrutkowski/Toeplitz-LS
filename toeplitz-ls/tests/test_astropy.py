@@ -285,3 +285,14 @@ class TestAstropy8Integration:
         scale = max(float(np.max(np.abs(p_ref))), 1.0)
         assert float(np.median(np.abs(p_tlsh - p_ref))) < 2e-2 * scale
         assert float(np.max(np.abs(p_tlsh - p_ref))) < 1e-1 * scale
+
+    def test_nonfinite_frequency_grid_rejected(self):
+        from toeplitz_ls import _astropy
+
+        t, y, dy, _ = _make_signal(M=64, seed=404)
+        backend_fn = _astropy._make_backend(tls, 1, 1)
+        for bad_f0 in (float("nan"), float("inf"), float("-inf")):
+            with pytest.raises(ValueError, match="positive|Frequencies"):
+                backend_fn(t, y, dy, bad_f0, 0.1, 16, nterms=1)
+        with pytest.raises(ValueError, match="positive|steps"):
+            backend_fn(t, y, dy, 0.5, float("nan"), 16, nterms=1)

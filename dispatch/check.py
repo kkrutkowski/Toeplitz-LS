@@ -43,8 +43,8 @@ HARNESS = r"""
 #include <string.h>
 
 /* Same layout the Python wrapper passes: t (double), y/dy (T), M, f0, df, N. */
-int tlsf_fastchi2(const double *, const float *, const float *, int, double, double, int, int, int, int, int, float *, float *);
-int tls_fastchi2(const double *, const double *, const double *, int, double, double, int, int, int, int, int, double *, double *);
+int tlsf_fastchi2_opts(const double *, const float *, const float *, int, double, double, int, int, int, int, int, int, int, float *, float *);
+int tls_fastchi2_opts(const double *, const double *, const double *, int, double, double, int, int, int, int, int, int, int, double *, double *);
 
 static void fill(double *t, double *y, int m) {
     for (int i = 0; i < m; ++i) {
@@ -61,8 +61,8 @@ int main(void) {
     fill(t, y, M);
     for (int i = 0; i < M; ++i) { dy[i] = 0.1; yf[i] = (float)y[i]; yd[i] = y[i]; dyf[i] = 0.1f; }
 
-    int stf = tlsf_fastchi2(t, yf, dyf, M, 0.1, 0.0125, N, DEGREE, 1, 1, 0, powerf, condf);
-    int std = tls_fastchi2(t, yd, dy, M, 0.1, 0.0125, N, DEGREE, 1, 1, 0, powerd, condd);
+    int stf = tlsf_fastchi2_opts(t, yf, dyf, M, 0.1, 0.0125, N, DEGREE, 1, 1, 0, 0, 0, powerf, condf);
+    int std = tls_fastchi2_opts(t, yd, dy, M, 0.1, 0.0125, N, DEGREE, 1, 1, 0, 0, 0, powerd, condd);
     if (stf != 0 || std != 0) { printf("STATUS %d %d\n", stf, std); return 1; }
 
     double bestf = 0, bestd = 0, sumd = 0;
@@ -84,15 +84,15 @@ HARNESS_WIN = r"""
 #include <stdio.h>
 #include <windows.h>
 
-typedef int (*fastchi2_f)(const double *, const float *, const float *, int, double, double, int, int, int, int, int, float *, float *);
-typedef int (*fastchi2_d)(const double *, const double *, const double *, int, double, double, int, int, int, int, int, double *, double *);
+typedef int (*fastchi2_f)(const double *, const float *, const float *, int, double, double, int, int, int, int, int, int, int, float *, float *);
+typedef int (*fastchi2_d)(const double *, const double *, const double *, int, double, double, int, int, int, int, int, int, int, double *, double *);
 
 int main(int argc, char **argv) {
     if (argc < 2) { printf("usage: harness <dll>\n"); return 2; }
     HMODULE dll = LoadLibraryA(argv[1]);
     if (!dll) { printf("LoadLibrary failed: %lu\n", GetLastError()); return 1; }
-    fastchi2_f ff = (fastchi2_f)GetProcAddress(dll, "tlsf_fastchi2");
-    fastchi2_d fd = (fastchi2_d)GetProcAddress(dll, "tls_fastchi2");
+    fastchi2_f ff = (fastchi2_f)GetProcAddress(dll, "tlsf_fastchi2_opts");
+    fastchi2_d fd = (fastchi2_d)GetProcAddress(dll, "tls_fastchi2_opts");
     if (!ff || !fd) { printf("GetProcAddress failed: %lu\n", GetLastError()); return 1; }
 
     enum { M = 64, N = 128, DEGREE = 3 };
@@ -107,8 +107,8 @@ int main(int argc, char **argv) {
         dyf[i] = 0.1f;
         yd[i] = y[i];
     }
-    if (ff(t, yf, dyf, M, 0.1, 0.0125, N, DEGREE, 1, 1, 0, powerf, condf) != 0) { printf("float call failed\n"); return 1; }
-    if (fd(t, yd, dy, M, 0.1, 0.0125, N, DEGREE, 1, 1, 0, powerd, condd) != 0) { printf("double call failed\n"); return 1; }
+    if (ff(t, yf, dyf, M, 0.1, 0.0125, N, DEGREE, 1, 1, 0, 0, 0, powerf, condf) != 0) { printf("float call failed\n"); return 1; }
+    if (fd(t, yd, dy, M, 0.1, 0.0125, N, DEGREE, 1, 1, 0, 0, 0, powerd, condd) != 0) { printf("double call failed\n"); return 1; }
     double bestf = 0, bestd = 0, sumd = 0;
     for (int i = 0; i < N; ++i) {
         if (powerf[i] > bestf) bestf = powerf[i];

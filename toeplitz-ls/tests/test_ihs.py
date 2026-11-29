@@ -407,6 +407,15 @@ class TestIHS(unittest.TestCase):
         with self.assertRaises(ValueError):
             _check_ihs_normalization("bogus")
 
+    def test_raw_neff_handles_mpmath_scales(self):
+        from toeplitz_ls._fastchi2 import _require_mpmath
+        from toeplitz_ls._ihs import _raw_neff
+
+        mp = _require_mpmath()
+        neff = _raw_neff([mp.mpf("1e200"), mp.mpf("1e200"), mp.mpf("2e200")])
+        self.assertTrue(np.isfinite(neff))
+        self.assertAlmostEqual(neff, 2.25**2 / (1.0 + 1.0 + 0.25**2), places=12)
+
 
 if __name__ == "__main__":
     unittest.main()

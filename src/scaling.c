@@ -426,6 +426,8 @@ int main(int argc, char **argv) {
 
         /* Warmup: rotate, execute */
         for (int i = 0; i < wups_b; i++) {
+            memcpy(y_re_run, y_re_src, M_beta * sizeof(FLOAT));
+            memcpy(y_im_run, y_im_src, M_beta * sizeof(FLOAT));
             double t0 = get_time_sec();
             for (int j = 0; j < M_beta; j++) {
                 FLOAT yr = y_re_run[j];
@@ -440,6 +442,8 @@ int main(int argc, char **argv) {
         /* Timed runs: (rotate + execute) */
         double t_total = 0.0;
         for (int i = 0; i < reps_b; i++) {
+            memcpy(y_re_run, y_re_src, M_beta * sizeof(FLOAT));
+            memcpy(y_im_run, y_im_src, M_beta * sizeof(FLOAT));
             double t0 = get_time_sec();
             for (int j = 0; j < M_beta; j++) {
                 FLOAT yr = y_re_run[j];

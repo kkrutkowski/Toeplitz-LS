@@ -555,6 +555,7 @@ shared int l_eff_chunk;
 shared int l_task_run;
 shared int l_part_run;
 shared int l_red_run;
+shared int l_batch_fallback;
 
 void main() {
     int tid = int(gl_LocalInvocationID.x);
@@ -674,11 +675,33 @@ void main() {
         int it2 = l_scan2[tid], pt2 = l_part_run + (it2 - n_p);
         int it3 = l_scan3[tid], pt3 = l_red_run  + (it3 - n_r);
 
-        if (wi < pc.num_wins && n_t > 0) {
-            if (n_p == 0 || pt2 + n_p > pc.max_part_slots || pt1 + n_t > pc.max_tasks) {
-                if (pt1 < pc.max_tasks) {
-                    d_tasks[pt1] = uvec4(uint(wi), uint(off0), uint(off0 + cnt), 0xffffffffu);
-                }
+        int last_tid = min(256, pc.num_wins - base) - 1;
+        if (tid == last_tid) {
+            l_batch_fallback = (l_part_run + it2 > pc.max_part_slots || l_task_run + it1 > pc.max_tasks) ? 1 : 0;
+        }
+        barrier();
+        if (l_batch_fallback != 0) {
+            n_t = (wi < pc.num_wins && cnt > 0) ? 1 : 0;
+            n_p = 0;
+            n_r = 0;
+            l_scan[tid] = n_t;
+            barrier();
+            for (int off = 1; off < 256; off <<= 1) {
+                int a1 = (tid >= off) ? l_scan[tid - off] : 0;
+                barrier();
+                l_scan[tid] += a1;
+                barrier();
+            }
+            it1 = l_scan[tid];
+            pt1 = l_task_run + (it1 - n_t);
+            it2 = 0;
+            it3 = 0;
+            if (wi < pc.num_wins && n_t > 0 && pt1 < pc.max_tasks) {
+                d_tasks[pt1] = uvec4(uint(wi), uint(off0), uint(off0 + cnt), 0xffffffffu);
+            }
+        } else if (wi < pc.num_wins && n_t > 0) {
+            if (n_p == 0) {
+                d_tasks[pt1] = uvec4(uint(wi), uint(off0), uint(off0 + cnt), 0xffffffffu);
             } else {
                 int step = (cnt + n_t - 1) / n_t;
                 for (int c = 0; c < n_t; ++c) {
@@ -690,10 +713,9 @@ void main() {
             }
         }
 
-        int last_tid = min(256, pc.num_wins - base) - 1;
         barrier();
         if (tid == last_tid) {
-            l_task_run += it1;
+            l_task_run = min(l_task_run + it1, pc.max_tasks);
             l_part_run += it2;
             l_red_run  += it3;
         }

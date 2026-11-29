@@ -1879,6 +1879,9 @@ bool vk_nufft1_record_set_output_scale(VkNufft1Plan* plan, VkCmdBatch* batch, do
     if (!plan || !isfinite(scale) || scale == 0.0) return false;
     if (scale == plan->output_scale) return true;
     plan->output_scale = scale;
+    bool had_tables = (plan->d_slot_deconv.buffer != VK_NULL_HANDLE || plan->d_nat_deconv.buffer != VK_NULL_HANDLE ||
+                       (plan->d_slot_deconv_f32.buffer != VK_NULL_HANDLE && plan->prec == VK_PREC_HALF));
+    if (had_tables) vk_batch_barrier_c2c(batch);
     bool rebuilt = false;
     if (plan->d_slot_deconv.buffer != VK_NULL_HANDLE) {
         if (!record_build_deconv_table(plan, batch, 1, false, vk_buf_slice(&plan->d_slot_deconv, 0, VK_WHOLE_SIZE), scale)) return false;

@@ -614,7 +614,14 @@ static inline tls_f16_t tls_f32_to_f16(float f) {
     return h;
 }
 #else
-static inline float tls_f16_to_f32(tls_f16_t h) {
+#    if defined(__GNUC__) || defined(__clang__)
+#        define NANOFFT_SW_FP16_NOINLINE __attribute__((noinline))
+#    elif defined(_MSC_VER)
+#        define NANOFFT_SW_FP16_NOINLINE __declspec(noinline)
+#    else
+#        define NANOFFT_SW_FP16_NOINLINE
+#    endif
+static NANOFFT_SW_FP16_NOINLINE float tls_f16_to_f32(tls_f16_t h) {
     uint32_t sign = ((uint32_t)h.bits & 0x8000u) << 16;
     uint32_t exp = (h.bits >> 10) & 0x1fu;
     uint32_t frac = h.bits & 0x03ffu;
@@ -641,7 +648,7 @@ static inline float tls_f16_to_f32(tls_f16_t h) {
     return f;
 }
 
-static inline tls_f16_t tls_f32_to_f16(float f) {
+static NANOFFT_SW_FP16_NOINLINE tls_f16_t tls_f32_to_f16(float f) {
     uint32_t u;
     memcpy(&u, &f, sizeof u);
     uint32_t sign = (u >> 16) & 0x8000u;
