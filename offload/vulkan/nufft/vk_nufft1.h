@@ -37,6 +37,7 @@ typedef struct VkSpreadConfig {
     bool use_smem;
     bool use_reg_acc;
     bool use_cpu_direct;
+    bool use_point_atomic;
     int wg_size;
     int t_j;
     int b_per_wg;
@@ -122,6 +123,13 @@ typedef struct VkNufft1Plan {
     VkBufferAlloc d_b_first;
     VkBufferAlloc d_b_shift;
     VkBufferAlloc d_b_weights;
+    VkBufferAlloc d_tasks;
+    VkBufferAlloc d_reduce_wins;
+    VkBufferAlloc d_indirect_cmds;
+    VkBufferAlloc d_part_tiles;
+    int max_tasks;
+    int max_part_slots;
+    bool use_task_list;
     VkBufferAlloc d_fft_buf;
     VkBufferAlloc d_spread_partials;
 } VkNufft1Plan;

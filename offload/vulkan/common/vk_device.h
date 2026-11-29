@@ -12,7 +12,7 @@
 
 typedef enum VkAutotuneMode { VK_AUTOTUNE_AUTO = 0, VK_AUTOTUNE_OFF = 1, VK_AUTOTUNE_FORCE = 2 } VkAutotuneMode;
 
-typedef enum VkPlanExecMode { VK_PLAN_SINGLE_PASS = 0, VK_PLAN_TWO_PASS = 1, VK_PLAN_MULTISTAGE_GLOBAL = 2 } VkPlanExecMode;
+typedef enum VkPlanExecMode { VK_PLAN_SINGLE_PASS = 0, VK_PLAN_TWO_PASS = 1, VK_PLAN_MULTISTAGE_GLOBAL = 2, VK_PLAN_THREE_PASS = 3 } VkPlanExecMode;
 
 typedef enum VkPrecKind { VK_PREC_HALF = 0, VK_PREC_FLOAT = 1, VK_PREC_DF = 2, VK_PREC_DOUBLE = 3 } VkPrecKind;
 
@@ -98,7 +98,12 @@ typedef struct VkDeviceFftConfig {
     bool has_subgroup_basic;
     bool has_subgroup_shuffle;
     bool has_subgroup_arithmetic;
+    bool has_subgroup_ballot;
     bool has_subgroup_size_control;
+    bool has_atomic_f32;
+    bool has_atomic_f64;
+    bool has_nv_sm_builtins;
+    bool disable_full_subgroups;
 
     char device_name[256];
     char driver_version[64];

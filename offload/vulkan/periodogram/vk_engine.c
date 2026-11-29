@@ -95,6 +95,16 @@ static void slot_clear_plans(VkStreamSlot* s) {
     s->cached_plan_bytes = 0;
 }
 
+static void slot_clear_slabs(VkStreamSlot* s) {
+    grow_buf_reset(&s->d_in);
+    grow_buf_reset(&s->d_src);
+    grow_buf_reset(&s->d_trig);
+    grow_buf_reset(&s->d_ihs_acc);
+    grow_buf_reset(&s->d_a_scratch);
+    grow_buf_reset(&s->d_power);
+    grow_buf_reset(&s->d_cond);
+}
+
 static size_t proj_one(const VkGrowBuf* b, size_t need) { return (need <= (size_t)b->buf.size) ? (size_t)b->buf.size : need; }
 
 static void trim_one(VkGrowBuf* b, size_t need) {
@@ -124,12 +134,15 @@ static void slot_enforce_budget(VkStreamSlot* s, size_t slot_budget, size_t need
     }
 }
 
-static VkNufft1Plan* slot_get_or_create_plan(VkStreamSlot* s, vk_mutex_t* plan_create_mtx, size_t slot_budget, VkPrecKind prec, int M_hint, int N_block, int w,
-                                             size_t plan_max_bs, VkPswfMode mode, bool geo_fp16) {
+static VkNufft1Plan* slot_get_or_create_plan_ex(VkStreamSlot* s, vk_mutex_t* plan_create_mtx, size_t slot_budget, VkPrecKind prec, int M_hint, int N_block,
+                                                int w, size_t plan_max_bs, size_t min_bs, VkPswfMode mode, bool geo_fp16) {
+    size_t replace_idx = SIZE_MAX;
     for (size_t i = 0; i < s->plan_count; ++i) {
         VkPlanCacheEntry* e = &s->plans[i];
         if (e->prec == prec && e->N_block == N_block && e->mode == mode && e->geo_fp16 == geo_fp16) {
-            return &e->plan;
+            if (e->plan.max_bs >= min_bs) return &e->plan;
+            replace_idx = i;
+            break;
         }
     }
 
@@ -137,6 +150,14 @@ static VkNufft1Plan* slot_get_or_create_plan(VkStreamSlot* s, vk_mutex_t* plan_c
     size_t sbytes = vk_scalar_bytes_for(prec);
     int init_M = (M_hint > 256) ? M_hint : 256;
     size_t est_bytes = 2u * plan_max_bs * (size_t)(2 * N_block) * cbytes + (size_t)init_M * (4u + sbytes + cbytes + (size_t)w * sbytes) * 3u;
+    if (replace_idx != SIZE_MAX) {
+        s->cached_plan_bytes -= (s->plans[replace_idx].est_bytes <= s->cached_plan_bytes) ? s->plans[replace_idx].est_bytes : s->cached_plan_bytes;
+        vk_nufft1_plan_destroy(&s->plans[replace_idx].plan);
+        if (replace_idx + 1u < s->plan_count) {
+            s->plans[replace_idx] = s->plans[s->plan_count - 1u];
+        }
+        s->plan_count--;
+    }
     if (slot_slab_bytes(s) + s->cached_plan_bytes + est_bytes > slot_budget && s->cached_plan_bytes > 0u) {
         slot_clear_plans(s);
     }
@@ -166,6 +187,11 @@ static VkNufft1Plan* slot_get_or_create_plan(VkStreamSlot* s, vk_mutex_t* plan_c
     s->plan_count++;
     s->cached_plan_bytes += est_bytes;
     return &e->plan;
+}
+
+static VkNufft1Plan* slot_get_or_create_plan(VkStreamSlot* s, vk_mutex_t* plan_create_mtx, size_t slot_budget, VkPrecKind prec, int M_hint, int N_block, int w,
+                                             size_t plan_max_bs, VkPswfMode mode, bool geo_fp16) {
+    return slot_get_or_create_plan_ex(s, plan_create_mtx, slot_budget, prec, M_hint, N_block, w, plan_max_bs, 1u, mode, geo_fp16);
 }
 
 /* ============================================================================
@@ -305,6 +331,43 @@ static void rt_release_slot(VkDeviceRuntime* rt, int idx) {
     vk_mutex_unlock(&rt->pool_mtx);
 }
 
+static void rt_evict_idle_slots(VkDeviceRuntime* rt, VkStreamSlot* active_slot) {
+    if (active_slot) slot_clear_plans(active_slot);
+    vk_mutex_lock(&rt->pool_mtx);
+    for (int i = 0; i < rt->idle_top; ++i) {
+        VkStreamSlot* idle_s = &rt->slots[rt->idle_stack[i]];
+        if (idle_s != active_slot) {
+            slot_clear_plans(idle_s);
+            slot_clear_slabs(idle_s);
+        }
+    }
+    vk_mutex_unlock(&rt->pool_mtx);
+}
+
+static bool slot_ensure_workspace_slabs(VkDeviceRuntime* rt, VkStreamSlot* slot, size_t in_bytes, size_t src_bytes, size_t trig_bytes, size_t acc_bytes,
+                                        size_t scr_bytes, size_t out_bytes, size_t cond_bytes, size_t cap_limit) {
+    slot_enforce_budget(slot, rt->slot_mem_budget, in_bytes, src_bytes, trig_bytes, acc_bytes, scr_bytes, out_bytes, cond_bytes);
+    const bool uma_up = (slot->d_in.kind == VK_MEM_UMA_UPLOAD);
+    const bool uma_dn = (slot->d_power.kind == VK_MEM_UMA_READBACK);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if ((uma_up || grow_buf_ensure(&slot->h_in, rt->ctx, in_bytes, 0u)) && (uma_dn || grow_buf_ensure(&slot->h_power, rt->ctx, out_bytes, 0u)) &&
+            (uma_dn || cond_bytes == 0u || grow_buf_ensure(&slot->h_cond, rt->ctx, cond_bytes, 0u)) &&
+            grow_buf_ensure(&slot->d_in, rt->ctx, in_bytes, cap_limit) && grow_buf_ensure(&slot->d_src, rt->ctx, src_bytes, cap_limit) &&
+            grow_buf_ensure(&slot->d_trig, rt->ctx, trig_bytes, cap_limit) &&
+            (acc_bytes == 0u || grow_buf_ensure(&slot->d_ihs_acc, rt->ctx, acc_bytes, cap_limit)) &&
+            grow_buf_ensure(&slot->d_power, rt->ctx, out_bytes, cap_limit) &&
+            (cond_bytes == 0u || grow_buf_ensure(&slot->d_cond, rt->ctx, cond_bytes, cap_limit)) &&
+            (scr_bytes == 0u || grow_buf_ensure(&slot->d_a_scratch, rt->ctx, scr_bytes, cap_limit))) {
+            return true;
+        }
+        if (attempt == 0) {
+            slot_clear_slabs(slot);
+            rt_evict_idle_slots(rt, slot);
+        }
+    }
+    return false;
+}
+
 static double rt_query_fp64_ratio(VkDeviceRuntime* rt) {
     vk_mutex_lock(&rt->fp64_probe_mtx);
     if (!rt->fp64_probed) {
@@ -403,7 +466,7 @@ static int execute_fastchi2_common(VkPrecKind prec, const double* t, const float
     double fp64_ratio = (prec == VK_PREC_DOUBLE) ? rt_query_fp64_ratio(rt) : 0.0;
 
     bool has_cond = (cond_out != nullptr);
-    VkGpuPlanChoice choice = vk_choose_gpu_periodogram_plan(Nf, M, degree, false, has_cond, mode, prec, dev_cfg, rt->num_slots, fp64_ratio);
+    VkGpuPlanChoice choice = vk_choose_gpu_periodogram_plan_ex(Nf, M, degree, false, has_cond, mode, prec, dev_cfg, rt->num_slots, fp64_ratio, f0, df);
     if (!choice.fits_budget) {
         char buf[256];
         snprintf(buf, sizeof(buf),
@@ -431,39 +494,69 @@ static int execute_fastchi2_common(VkPrecKind prec, const double* t, const float
     const size_t off_w = (xbytes + 63u) & ~(size_t)63u;
     const size_t off_yw = off_w + ((wbytes + 63u) & ~(size_t)63u);
     const size_t in_bytes = off_yw + wbytes;
-    const size_t src_bytes = 2u * (size_t)choice.B_chunk * (size_t)M * cbytes;
+    const size_t src_bytes = choice.use_flat ? (2u * (size_t)M * cbytes) : (2u * (size_t)choice.B_chunk * (size_t)M * cbytes);
     const size_t chunk_bins_max = (size_t)choice.B_chunk * (size_t)choice.nout;
-    const size_t trig_bytes = (size_t)(3 * degree) * chunk_bins_max * cbytes;
+    const size_t trig_bytes =
+        choice.use_flat ? (((size_t)choice.flat_nout_w + (size_t)choice.flat_nout_y) * cbytes) : ((size_t)(3 * degree) * chunk_bins_max * cbytes);
     const size_t out_bytes = (size_t)Nf * obytes;
     const size_t cond_bytes = has_cond ? out_bytes : 0u;
-    const size_t chunk_items_max = is_half ? (chunk_bins_max >> 1) : chunk_bins_max;
+    const size_t chunk_items_max = choice.use_flat ? (size_t)Nf : (is_half ? (chunk_bins_max >> 1) : chunk_bins_max);
     const size_t chunk_items_pad = (chunk_items_max + 63u) & ~(size_t)63u;
     const size_t scr_bytes =
         vk_fastchi2_needs_scratch(dev_cfg, prec, degree) ? (2u * (size_t)(2 * degree - 1) * chunk_items_pad * vk_solve_real_bytes_for(prec)) : 0u;
     const size_t max_alloc = vk_device_safe_max_alloc_bytes(dev_cfg);
     const size_t cap_limit = (rt->slot_mem_budget < max_alloc) ? rt->slot_mem_budget : max_alloc;
 
-    slot_enforce_budget(slot, rt->slot_mem_budget, in_bytes, src_bytes, trig_bytes, 0u, scr_bytes, out_bytes, cond_bytes);
-
-    VkNufft1Plan* plan =
-        slot_get_or_create_plan(slot, &rt->plan_create_mtx, rt->slot_mem_budget, prec, M, choice.N_block, choice.w, choice.plan_max_bs, mode, false);
-    if (!plan || !vk_nufft1_ensure_point_capacity(plan, M)) {
-        set_last_error("Failed to create or resize Vulkan NuFFT-1 plan");
-        ret = TLS_VK_ERR_ALLOC;
-        goto cleanup;
-    }
-
-    const bool uma_up = (slot->d_in.kind == VK_MEM_UMA_UPLOAD);
-    const bool uma_dn = (slot->d_power.kind == VK_MEM_UMA_READBACK);
-    if ((!uma_up && !grow_buf_ensure(&slot->h_in, rt->ctx, in_bytes, 0u)) || (!uma_dn && !grow_buf_ensure(&slot->h_power, rt->ctx, out_bytes, 0u)) ||
-        (!uma_dn && has_cond && !grow_buf_ensure(&slot->h_cond, rt->ctx, cond_bytes, 0u)) || !grow_buf_ensure(&slot->d_in, rt->ctx, in_bytes, cap_limit) ||
-        !grow_buf_ensure(&slot->d_src, rt->ctx, src_bytes, cap_limit) || !grow_buf_ensure(&slot->d_trig, rt->ctx, trig_bytes, cap_limit) ||
-        !grow_buf_ensure(&slot->d_power, rt->ctx, out_bytes, cap_limit) || (has_cond && !grow_buf_ensure(&slot->d_cond, rt->ctx, cond_bytes, cap_limit)) ||
-        (scr_bytes > 0u && !grow_buf_ensure(&slot->d_a_scratch, rt->ctx, scr_bytes, cap_limit))) {
+    if (!slot_ensure_workspace_slabs(rt, slot, in_bytes, src_bytes, trig_bytes, 0u, scr_bytes, out_bytes, cond_bytes, cap_limit)) {
         set_last_error("Vulkan buffer workspace allocation failed");
         ret = TLS_VK_ERR_ALLOC;
         goto cleanup;
     }
+
+    VkNufft1Plan* plan = nullptr;
+    VkNufft1Plan* plan_y = nullptr;
+    if (choice.use_flat) {
+        size_t bs_w = (choice.flat_N_w == choice.flat_N_y) ? 2u : 1u;
+        if (!slot_get_or_create_plan_ex(slot, &rt->plan_create_mtx, rt->slot_mem_budget, prec, M, choice.flat_N_w, choice.w, bs_w, bs_w, mode, false) ||
+            (choice.flat_N_y != choice.flat_N_w &&
+             !slot_get_or_create_plan_ex(slot, &rt->plan_create_mtx, rt->slot_mem_budget, prec, M, choice.flat_N_y, choice.w, 1u, 1u, mode, false))) {
+            rt_evict_idle_slots(rt, slot);
+            if (!slot_get_or_create_plan_ex(slot, &rt->plan_create_mtx, rt->slot_mem_budget, prec, M, choice.flat_N_w, choice.w, bs_w, bs_w, mode, false) ||
+                (choice.flat_N_y != choice.flat_N_w &&
+                 !slot_get_or_create_plan_ex(slot, &rt->plan_create_mtx, rt->slot_mem_budget, prec, M, choice.flat_N_y, choice.w, 1u, 1u, mode, false))) {
+                set_last_error("Failed to create or resize Vulkan flat NuFFT-1 plans");
+                ret = TLS_VK_ERR_ALLOC;
+                goto cleanup;
+            }
+        }
+        /* Re-resolve after any s->plans realloc or eviction above */
+        plan = slot_get_or_create_plan_ex(slot, &rt->plan_create_mtx, rt->slot_mem_budget, prec, M, choice.flat_N_w, choice.w, bs_w, bs_w, mode, false);
+        plan_y = slot_get_or_create_plan_ex(slot, &rt->plan_create_mtx, rt->slot_mem_budget, prec, M, choice.flat_N_y, choice.w, 1u, 1u, mode, false);
+        if (!plan || !plan_y || !vk_nufft1_ensure_point_capacity(plan, M) || (plan_y != plan && !vk_nufft1_ensure_point_capacity(plan_y, M))) {
+            rt_evict_idle_slots(rt, slot);
+            plan = slot_get_or_create_plan_ex(slot, &rt->plan_create_mtx, rt->slot_mem_budget, prec, M, choice.flat_N_w, choice.w, bs_w, bs_w, mode, false);
+            plan_y = slot_get_or_create_plan_ex(slot, &rt->plan_create_mtx, rt->slot_mem_budget, prec, M, choice.flat_N_y, choice.w, 1u, 1u, mode, false);
+            if (!plan || !plan_y || !vk_nufft1_ensure_point_capacity(plan, M) || (plan_y != plan && !vk_nufft1_ensure_point_capacity(plan_y, M))) {
+                set_last_error("Failed to create or resize Vulkan flat NuFFT-1 plans");
+                ret = TLS_VK_ERR_ALLOC;
+                goto cleanup;
+            }
+        }
+    } else {
+        plan = slot_get_or_create_plan(slot, &rt->plan_create_mtx, rt->slot_mem_budget, prec, M, choice.N_block, choice.w, choice.plan_max_bs, mode, false);
+        if (!plan || !vk_nufft1_ensure_point_capacity(plan, M)) {
+            rt_evict_idle_slots(rt, slot);
+            plan = slot_get_or_create_plan(slot, &rt->plan_create_mtx, rt->slot_mem_budget, prec, M, choice.N_block, choice.w, choice.plan_max_bs, mode, false);
+            if (!plan || !vk_nufft1_ensure_point_capacity(plan, M)) {
+                set_last_error("Failed to create or resize Vulkan NuFFT-1 plan");
+                ret = TLS_VK_ERR_ALLOC;
+                goto cleanup;
+            }
+        }
+    }
+
+    const bool uma_up = (slot->d_in.kind == VK_MEM_UMA_UPLOAD);
+    const bool uma_dn = (slot->d_power.kind == VK_MEM_UMA_READBACK);
 
     /* Pack (x, w, yw) directly into UMA d_in (zero-copy) or mapped upload slab -> single H2D copy */
     uint8_t* h_in_ptr = (uint8_t*)(uma_up ? slot->d_in.buf.mapped : slot->h_in.buf.mapped);
@@ -498,45 +591,43 @@ static int execute_fastchi2_common(VkPrecKind prec, const double* t, const float
         vk_batch_copy(&slot->batch, vk_buf_slice(&slot->h_in.buf, 0, in_bytes), d_in_s, in_bytes);
         vk_batch_barrier_t2c(&slot->batch);
     }
-    if (is_half) {
-        if (!vk_nufft1_record_set_output_scale(plan, &slot->batch, g_tls_fc2_host.row_scale)) {
+    if (choice.use_flat) {
+        if (!vk_nufft1_record_set_output_scale(plan, &slot->batch, 1.0)) {
             ret = TLS_VK_ERR_RUNTIME;
             goto cleanup;
         }
-    }
-
-    VkBufferSlice d_phi = is_half ? (VkBufferSlice){0} : vk_nufft1_get_slot_phi_hat(plan, &slot->batch);
-    VkBufferSlice d_dec = is_half ? (VkBufferSlice){0} : vk_nufft1_get_slot_deconv(plan, &slot->batch);
-    if (!is_half && (!vk_slice_valid(d_phi) || !vk_slice_valid(d_dec))) {
-        ret = TLS_VK_ERR_ALLOC;
-        goto cleanup;
-    }
-
-    for (int b_start = 0; b_start < choice.B_total; b_start += choice.B_chunk) {
-        if (b_start > 0) vk_batch_barrier_c2c(&slot->batch);
-        int b_cnt = (choice.B_total - b_start < choice.B_chunk) ? (choice.B_total - b_start) : choice.B_chunk;
-        size_t chunk_bins = (size_t)b_cnt * (size_t)choice.nout;
-
-        for (int harm = 1; harm <= 2 * degree; ++harm) {
-            if (harm > 1) vk_batch_barrier_c2c(&slot->batch);
-            bool need_yw = (harm <= degree);
-            double qf0 = (double)harm * f0;
-            double qbdf = (double)harm * block_df;
-            /* build_subgrid_sources writes only d_src and reads only d_in (disjoint from
-             * set_points buffers), so placing it before set_points overlaps both on the GPU
-             * and uses set_points' trailing c2c barrier for both! */
-            if (!vk_record_build_subgrid_sources(rt->ctx, &slot->batch, prec, df_vk, d_in_s, 0u, d_in_s, w_off_elems, d_in_s, yw_off_elems, need_yw, d_src_s, M,
-                                                 b_start, b_cnt, qf0, qbdf, subgrid_wg)) {
+        if (plan_y != plan) {
+            double y_scale = (double)plan_y->nfft / (double)plan->nfft;
+            if (!vk_nufft1_record_set_output_scale(plan_y, &slot->batch, y_scale)) {
                 ret = TLS_VK_ERR_RUNTIME;
                 goto cleanup;
             }
-            if (!vk_nufft1_record_set_points(plan, &slot->batch, d_x_s, M, df, harm)) {
+        }
+        if (!vk_record_build_subgrid_sources(rt->ctx, &slot->batch, prec, df_vk, d_in_s, 0u, d_in_s, w_off_elems, d_in_s, yw_off_elems, true, d_src_s, M, 0, 1,
+                                             0.0, 0.0, subgrid_wg)) {
+            ret = TLS_VK_ERR_RUNTIME;
+            goto cleanup;
+        }
+        if (!vk_nufft1_record_set_points(plan, &slot->batch, d_x_s, M, df, 1)) {
+            ret = TLS_VK_ERR_RUNTIME;
+            goto cleanup;
+        }
+        if (plan_y == plan) {
+            if (!vk_nufft1_record_execute(plan, &slot->batch, d_src_s, 0u, d_trig_s, 0u, 2u, VK_NUFFT_ORDER_NATURAL)) {
                 ret = TLS_VK_ERR_RUNTIME;
                 goto cleanup;
             }
-            size_t row_idx = need_yw ? (size_t)(2 * (harm - 1)) : (size_t)(degree + harm - 1);
-            size_t bs = (size_t)(need_yw ? (2 * b_cnt) : b_cnt);
-            if (!vk_nufft1_record_execute(plan, &slot->batch, d_src_s, 0u, d_trig_s, (uint32_t)(row_idx * chunk_bins), bs, nufft_order)) {
+        } else {
+            if (!vk_nufft1_record_execute(plan, &slot->batch, d_src_s, 0u, d_trig_s, 0u, 1u, VK_NUFFT_ORDER_NATURAL)) {
+                ret = TLS_VK_ERR_RUNTIME;
+                goto cleanup;
+            }
+            vk_batch_barrier_c2c(&slot->batch);
+            if (!vk_nufft1_record_set_points(plan_y, &slot->batch, d_x_s, M, df, 1)) {
+                ret = TLS_VK_ERR_RUNTIME;
+                goto cleanup;
+            }
+            if (!vk_nufft1_record_execute(plan_y, &slot->batch, d_src_s, (uint32_t)M, d_trig_s, (uint32_t)choice.flat_nout_w, 1u, VK_NUFFT_ORDER_NATURAL)) {
                 ret = TLS_VK_ERR_RUNTIME;
                 goto cleanup;
             }
@@ -544,27 +635,85 @@ static int execute_fastchi2_common(VkPrecKind prec, const double* t, const float
         vk_batch_barrier_c2c(&slot->batch);
 
         VkFastChi2SolveParams sp = {
-            degree,
-            M,
-            Nf,
-            choice.nfft,
-            plan->log_nfft,
-            choice.nout,
-            plan->output_shift,
-            b_start,
-            b_cnt,
-            mode,
-            norm,
-            g_tls_fc2_host.ws_fft,
-            g_tls_fc2_host.yws_fft,
-            g_tls_fc2_host.chi2_ref,
-            g_tls_fc2_host.b_param,
-            g_tls_fc2_host.cyb,
-            solve_wg,
+            degree,   M,    Nf,   choice.nfft,           plan->log_nfft,         choice.flat_nout_w,      choice.flat_m0,         0,
+            1,        mode, norm, g_tls_fc2_host.ws_fft, g_tls_fc2_host.yws_fft, g_tls_fc2_host.chi2_ref, g_tls_fc2_host.b_param, g_tls_fc2_host.cyb,
+            solve_wg, true,
         };
-        if (!vk_record_fastchi2_solve(rt->ctx, &slot->batch, prec, df_vk, d_trig_s, d_phi, d_dec, d_scr_s, d_pow_s, d_cnd_s, has_cond, !is_half, &sp)) {
+        if (!vk_record_fastchi2_solve(rt->ctx, &slot->batch, prec, df_vk, d_trig_s, (VkBufferSlice){0}, (VkBufferSlice){0}, d_scr_s, d_pow_s, d_cnd_s, has_cond,
+                                      false, &sp)) {
             ret = TLS_VK_ERR_RUNTIME;
             goto cleanup;
+        }
+    } else {
+        if (is_half) {
+            if (!vk_nufft1_record_set_output_scale(plan, &slot->batch, g_tls_fc2_host.row_scale)) {
+                ret = TLS_VK_ERR_RUNTIME;
+                goto cleanup;
+            }
+        }
+
+        VkBufferSlice d_phi = is_half ? (VkBufferSlice){0} : vk_nufft1_get_slot_phi_hat(plan, &slot->batch);
+        VkBufferSlice d_dec = is_half ? (VkBufferSlice){0} : vk_nufft1_get_slot_deconv(plan, &slot->batch);
+        if (!is_half && (!vk_slice_valid(d_phi) || !vk_slice_valid(d_dec))) {
+            ret = TLS_VK_ERR_ALLOC;
+            goto cleanup;
+        }
+
+        for (int b_start = 0; b_start < choice.B_total; b_start += choice.B_chunk) {
+            if (b_start > 0) vk_batch_barrier_c2c(&slot->batch);
+            int b_cnt = (choice.B_total - b_start < choice.B_chunk) ? (choice.B_total - b_start) : choice.B_chunk;
+            size_t chunk_bins = (size_t)b_cnt * (size_t)choice.nout;
+
+            for (int harm = 1; harm <= 2 * degree; ++harm) {
+                if (harm > 1) vk_batch_barrier_c2c(&slot->batch);
+                bool need_yw = (harm <= degree);
+                double qf0 = (double)harm * f0;
+                double qbdf = (double)harm * block_df;
+                /* build_subgrid_sources writes only d_src and reads only d_in (disjoint from
+                 * set_points buffers), so placing it before set_points overlaps both on the GPU
+                 * and uses set_points' trailing c2c barrier for both! */
+                if (!vk_record_build_subgrid_sources(rt->ctx, &slot->batch, prec, df_vk, d_in_s, 0u, d_in_s, w_off_elems, d_in_s, yw_off_elems, need_yw,
+                                                     d_src_s, M, b_start, b_cnt, qf0, qbdf, subgrid_wg)) {
+                    ret = TLS_VK_ERR_RUNTIME;
+                    goto cleanup;
+                }
+                if (!vk_nufft1_record_set_points(plan, &slot->batch, d_x_s, M, df, harm)) {
+                    ret = TLS_VK_ERR_RUNTIME;
+                    goto cleanup;
+                }
+                size_t row_idx = need_yw ? (size_t)(2 * (harm - 1)) : (size_t)(degree + harm - 1);
+                size_t bs = (size_t)(need_yw ? (2 * b_cnt) : b_cnt);
+                if (!vk_nufft1_record_execute(plan, &slot->batch, d_src_s, 0u, d_trig_s, (uint32_t)(row_idx * chunk_bins), bs, nufft_order)) {
+                    ret = TLS_VK_ERR_RUNTIME;
+                    goto cleanup;
+                }
+            }
+            vk_batch_barrier_c2c(&slot->batch);
+
+            VkFastChi2SolveParams sp = {
+                degree,
+                M,
+                Nf,
+                choice.nfft,
+                plan->log_nfft,
+                choice.nout,
+                plan->output_shift,
+                b_start,
+                b_cnt,
+                mode,
+                norm,
+                g_tls_fc2_host.ws_fft,
+                g_tls_fc2_host.yws_fft,
+                g_tls_fc2_host.chi2_ref,
+                g_tls_fc2_host.b_param,
+                g_tls_fc2_host.cyb,
+                solve_wg,
+                false,
+            };
+            if (!vk_record_fastchi2_solve(rt->ctx, &slot->batch, prec, df_vk, d_trig_s, d_phi, d_dec, d_scr_s, d_pow_s, d_cnd_s, has_cond, !is_half, &sp)) {
+                ret = TLS_VK_ERR_RUNTIME;
+                goto cleanup;
+            }
         }
     }
 
@@ -666,26 +815,26 @@ static int execute_ihs_common(VkPrecKind prec, const double* t, const float* y_f
     const size_t max_alloc = vk_device_safe_max_alloc_bytes(dev_cfg);
     const size_t cap_limit = (rt->slot_mem_budget < max_alloc) ? rt->slot_mem_budget : max_alloc;
 
-    slot_enforce_budget(slot, rt->slot_mem_budget, in_bytes, src_bytes, z_bytes, acc_bytes, 0u, out_bytes, 0u);
-
-    VkNufft1Plan* plan =
-        slot_get_or_create_plan(slot, &rt->plan_create_mtx, rt->slot_mem_budget, prec, M, choice.N_block, choice.w, choice.plan_max_bs, mode, is_half);
-    if (!plan || !vk_nufft1_ensure_point_capacity(plan, M)) {
-        set_last_error("Failed to create or resize Vulkan NuFFT-1 plan");
-        ret = TLS_VK_ERR_ALLOC;
-        goto cleanup;
-    }
-
-    const bool uma_up = (slot->d_in.kind == VK_MEM_UMA_UPLOAD);
-    const bool uma_dn = (slot->d_power.kind == VK_MEM_UMA_READBACK);
-    if ((!uma_up && !grow_buf_ensure(&slot->h_in, rt->ctx, in_bytes, 0u)) || (!uma_dn && !grow_buf_ensure(&slot->h_power, rt->ctx, out_bytes, 0u)) ||
-        !grow_buf_ensure(&slot->d_in, rt->ctx, in_bytes, cap_limit) || !grow_buf_ensure(&slot->d_src, rt->ctx, src_bytes, cap_limit) ||
-        !grow_buf_ensure(&slot->d_trig, rt->ctx, z_bytes, cap_limit) || (acc_bytes > 0u && !grow_buf_ensure(&slot->d_ihs_acc, rt->ctx, acc_bytes, cap_limit)) ||
-        !grow_buf_ensure(&slot->d_power, rt->ctx, out_bytes, cap_limit)) {
+    if (!slot_ensure_workspace_slabs(rt, slot, in_bytes, src_bytes, z_bytes, acc_bytes, 0u, out_bytes, 0u, cap_limit)) {
         set_last_error("Vulkan buffer workspace allocation failed");
         ret = TLS_VK_ERR_ALLOC;
         goto cleanup;
     }
+
+    VkNufft1Plan* plan =
+        slot_get_or_create_plan(slot, &rt->plan_create_mtx, rt->slot_mem_budget, prec, M, choice.N_block, choice.w, choice.plan_max_bs, mode, is_half);
+    if (!plan || !vk_nufft1_ensure_point_capacity(plan, M)) {
+        rt_evict_idle_slots(rt, slot);
+        plan = slot_get_or_create_plan(slot, &rt->plan_create_mtx, rt->slot_mem_budget, prec, M, choice.N_block, choice.w, choice.plan_max_bs, mode, is_half);
+        if (!plan || !vk_nufft1_ensure_point_capacity(plan, M)) {
+            set_last_error("Failed to create or resize Vulkan NuFFT-1 plan");
+            ret = TLS_VK_ERR_ALLOC;
+            goto cleanup;
+        }
+    }
+
+    const bool uma_up = (slot->d_in.kind == VK_MEM_UMA_UPLOAD);
+    const bool uma_dn = (slot->d_power.kind == VK_MEM_UMA_READBACK);
 
     uint8_t* h_in_ptr = (uint8_t*)(uma_up ? slot->d_in.buf.mapped : slot->h_in.buf.mapped);
     memcpy(h_in_ptr, g_tls_ihs_host.x, xbytes);

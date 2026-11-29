@@ -62,6 +62,7 @@ extern PFN_vkCreateInstance tls_pfn_vkCreateInstance;
     X(vkCmdBindDescriptorSets)                  \
     X(vkCmdPushConstants)                       \
     X(vkCmdDispatch)                            \
+    X(vkCmdDispatchIndirect)                    \
     X(vkCmdCopyBuffer)                          \
     X(vkCmdFillBuffer)                          \
     X(vkCmdPipelineBarrier)
@@ -119,6 +120,7 @@ TLS_VK_INSTANCE_FUNCS(TLS_VK_DECL_PFN)
 #define vkCmdBindDescriptorSets tls_pfn_vkCmdBindDescriptorSets
 #define vkCmdPushConstants tls_pfn_vkCmdPushConstants
 #define vkCmdDispatch tls_pfn_vkCmdDispatch
+#define vkCmdDispatchIndirect tls_pfn_vkCmdDispatchIndirect
 #define vkCmdCopyBuffer tls_pfn_vkCmdCopyBuffer
 #define vkCmdFillBuffer tls_pfn_vkCmdFillBuffer
 #define vkCmdPipelineBarrier tls_pfn_vkCmdPipelineBarrier

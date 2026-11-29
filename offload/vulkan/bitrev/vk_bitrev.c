@@ -205,10 +205,12 @@ static size_t build_and_filter_cands(const VkBitRevEngine* eng, bool in_place, V
         raw[nr++] = (VkBitRevCandidate){"cobra_w4_wg128", 128, sw4, true, false, VK_BITREV_LUT_NONE, 4, false};
         raw[nr++] = (VkBitRevCandidate){"scalar_cobra_w4", 32, 0, false, true, VK_BITREV_LUT_COBRA_W4, 6, true};
     }
-    if (in_place) {
-        raw[nr++] = (VkBitRevCandidate){"lut_pairs_w256", 256, 0, false, false, VK_BITREV_LUT_PAIRS, 1, true};
-    } else {
-        raw[nr++] = (VkBitRevCandidate){"lut_idx_w256", 256, 0, false, false, VK_BITREV_LUT_IDX, 2, true};
+    if (eng->logN <= 18) {
+        if (in_place) {
+            raw[nr++] = (VkBitRevCandidate){"lut_pairs_w256", 256, 0, false, false, VK_BITREV_LUT_PAIRS, 1, true};
+        } else {
+            raw[nr++] = (VkBitRevCandidate){"lut_idx_w256", 256, 0, false, false, VK_BITREV_LUT_IDX, 2, true};
+        }
     }
     raw[nr++] = (VkBitRevCandidate){"naive_w256", 256, 0, false, false, VK_BITREV_LUT_NONE, 0, false};
     raw[nr++] = (VkBitRevCandidate){"naive_w128", 128, 0, false, false, VK_BITREV_LUT_NONE, 0, false};

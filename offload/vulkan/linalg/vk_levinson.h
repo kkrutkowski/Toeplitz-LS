@@ -28,6 +28,7 @@ typedef struct VkFastChi2SolveParams {
     double b_param;
     VkCybenkoModel cyb;
     size_t wg_size;
+    bool use_flat;
 } VkFastChi2SolveParams;
 
 typedef struct VkIhsSolveParams {

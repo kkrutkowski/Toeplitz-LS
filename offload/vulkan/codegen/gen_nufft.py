@@ -349,50 +349,86 @@ void main() {{
 def _gen_bucket_shaders() -> dict[str, dict]:
     out: dict[str, dict] = {}
 
-    out["nufft_bucket_count"] = {
-        "source": glsl_header()
-        + """
-layout(constant_id = 0) const uint WG_SIZE       = 128u;
-layout(constant_id = 1) const uint USE_SMEM_HIST = 0u;
-layout(constant_id = 2) const uint HIST_BINS     = 1u;
-layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
-
-layout(std430, binding = 0) readonly buffer FirstBuf { int d_first[]; };
-layout(std430, binding = 1) buffer CountBuf { int d_bucket_counts[]; };
-
-layout(push_constant) uniform Push {
-    int M;
-    int w;
-    int log2_win;
-    int win_mask;
-    int nw_mask;
-} pc;
-
-shared int l_hist[HIST_BINS];
-
-void main() {
-    int m = int(gl_GlobalInvocationID.x);
-    if (USE_SMEM_HIST != 0u) {
-        int tid = int(gl_LocalInvocationID.x);
-        for (int i = tid; i < int(HIST_BINS); i += int(WG_SIZE)) {
-            l_hist[i] = 0;
-        }
-        barrier();
-        if (m < pc.M) {
-            int first = d_first[m];
-            int w0 = first >> pc.log2_win;
-            atomicAdd(l_hist[w0], 1);
-            if ((first & pc.win_mask) + pc.w > (pc.win_mask + 1)) {
-                int w1 = (w0 + 1) & pc.nw_mask;
-                atomicAdd(l_hist[w1], 1);
+    for use_ballot in (False, True):
+        suffix = "_sg" if use_ballot else ""
+        hdr = glsl_header(subgroup_ballot=use_ballot, subgroup_arith=use_ballot)
+        if use_ballot:
+            global_count_body = """
+        bool todo = (m < pc.M);
+        int first = todo ? d_first[m] : 0;
+        int w0 = todo ? (first >> pc.log2_win) : -1;
+        bool has1 = todo && ((first & pc.win_mask) + pc.w > (pc.win_mask + 1));
+        int w1 = has1 ? ((w0 + 1) & pc.nw_mask) : -1;
+        bool need0 = todo;
+        while (true) {
+            int target = subgroupMax(need0 ? w0 : -1);
+            if (target < 0) break;
+            bool hit = need0 && (w0 == target);
+            uvec4 hm = subgroupBallot(hit);
+            if (gl_SubgroupInvocationID == subgroupBallotFindLSB(hm)) {
+                uint cnt = bitCount(hm.x) + bitCount(hm.y) + bitCount(hm.z) + bitCount(hm.w);
+                atomicAdd(d_bucket_counts[target], int(cnt));
             }
+            if (hit) need0 = false;
         }
-        barrier();
-        for (int i = tid; i < int(HIST_BINS); i += int(WG_SIZE)) {
-            int c = l_hist[i];
-            if (c != 0) atomicAdd(d_bucket_counts[i], c);
+        bool need1 = has1;
+        while (true) {
+            int target = subgroupMax(need1 ? w1 : -1);
+            if (target < 0) break;
+            bool hit = need1 && (w1 == target);
+            uvec4 hm = subgroupBallot(hit);
+            if (gl_SubgroupInvocationID == subgroupBallotFindLSB(hm)) {
+                uint cnt = bitCount(hm.x) + bitCount(hm.y) + bitCount(hm.z) + bitCount(hm.w);
+                atomicAdd(d_bucket_counts[target], int(cnt));
+            }
+            if (hit) need1 = false;
+        }"""
+            scatter_body = """
+    bool todo = (m < pc.M);
+    int first = todo ? d_first[m] : 0;
+    int w0 = todo ? (first >> pc.log2_win) : -1;
+    bool has1 = todo && ((first & pc.win_mask) + pc.w > (pc.win_mask + 1));
+    int w1 = has1 ? ((w0 + 1) & pc.nw_mask) : -1;
+    bool need0 = todo;
+    while (true) {
+        int target = subgroupMax(need0 ? w0 : -1);
+        if (target < 0) break;
+        bool hit = need0 && (w0 == target);
+        uvec4 hm = subgroupBallot(hit);
+        uint lane = subgroupBallotFindLSB(hm);
+        int local_base = -1;
+        if (gl_SubgroupInvocationID == lane) {
+            uint total = bitCount(hm.x) + bitCount(hm.y) + bitCount(hm.z) + bitCount(hm.w);
+            local_base = atomicAdd(d_bucket_counts[target], int(total));
         }
-    } else {
+        int base = subgroupMax(local_base);
+        if (hit) {
+            uint rank = subgroupBallotExclusiveBitCount(hm);
+            d_bucket_m[base + int(rank)] = m;
+            need0 = false;
+        }
+    }
+    bool need1 = has1;
+    while (true) {
+        int target = subgroupMax(need1 ? w1 : -1);
+        if (target < 0) break;
+        bool hit = need1 && (w1 == target);
+        uvec4 hm = subgroupBallot(hit);
+        uint lane = subgroupBallotFindLSB(hm);
+        int local_base = -1;
+        if (gl_SubgroupInvocationID == lane) {
+            uint total = bitCount(hm.x) + bitCount(hm.y) + bitCount(hm.z) + bitCount(hm.w);
+            local_base = atomicAdd(d_bucket_counts[target], int(total));
+        }
+        int base = subgroupMax(local_base);
+        if (hit) {
+            uint rank = subgroupBallotExclusiveBitCount(hm);
+            d_bucket_m[base + int(rank)] = m;
+            need1 = false;
+        }
+    }"""
+        else:
+            global_count_body = """
         if (m >= pc.M) return;
         int first = d_first[m];
         int w0 = first >> pc.log2_win;
@@ -400,105 +436,8 @@ void main() {
         if ((first & pc.win_mask) + pc.w > (pc.win_mask + 1)) {
             int w1 = (w0 + 1) & pc.nw_mask;
             atomicAdd(d_bucket_counts[w1], 1);
-        }
-    }
-}
-""",
-        "check_nocontract": False,
-    }
-
-    out["nufft_bucket_scan"] = {
-        "source": glsl_header()
-        + """
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
-
-layout(std430, binding = 0) buffer CountBuf { int d_bucket_counts[]; };
-layout(std430, binding = 1) writeonly buffer OffBuf { int d_bucket_off[]; };
-
-layout(push_constant) uniform Push {
-    int num_wins;
-} pc;
-
-shared int l_scan[256];
-shared int l_running;
-
-void main() {
-    int tid = int(gl_LocalInvocationID.x);
-    if (pc.num_wins <= 256) {
-        int val = (tid < pc.num_wins) ? d_bucket_counts[tid] : 0;
-        l_scan[tid] = val;
-        barrier();
-        for (int off = 1; off < 256; off <<= 1) {
-            int add = (tid >= off) ? l_scan[tid - off] : 0;
-            barrier();
-            l_scan[tid] += add;
-            barrier();
-        }
-        int incl = l_scan[tid];
-        int pref = incl - val;
-        if (tid < pc.num_wins) {
-            d_bucket_off[tid] = pref;
-            d_bucket_counts[tid] = pref;
-        }
-        if (tid == pc.num_wins - 1) {
-            d_bucket_off[pc.num_wins] = incl;
-        }
-    } else {
-        if (tid == 0) l_running = 0;
-        barrier();
-        for (int base = 0; base < pc.num_wins; base += 256) {
-            int wi = base + tid;
-            int val = (wi < pc.num_wins) ? d_bucket_counts[wi] : 0;
-            l_scan[tid] = val;
-            barrier();
-            for (int off = 1; off < 256; off <<= 1) {
-                int add = (tid >= off) ? l_scan[tid - off] : 0;
-                barrier();
-                l_scan[tid] += add;
-                barrier();
-            }
-            int incl = l_scan[tid];
-            int pref = incl - val;
-            int run = l_running;
-            if (wi < pc.num_wins) {
-                d_bucket_off[wi] = run + pref;
-                d_bucket_counts[wi] = run + pref;
-            }
-            int last_tid = min(256, pc.num_wins - base) - 1;
-            barrier();
-            if (tid == last_tid) {
-                l_running = run + incl;
-            }
-            barrier();
-        }
-        if (tid == 0) {
-            d_bucket_off[pc.num_wins] = l_running;
-        }
-    }
-}
-""",
-        "check_nocontract": False,
-    }
-
-    out["nufft_bucket_scatter"] = {
-        "source": glsl_header()
-        + """
-layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
-
-layout(std430, binding = 0) readonly buffer FirstBuf { int d_first[]; };
-layout(std430, binding = 1) buffer CountBuf { int d_bucket_counts[]; };
-layout(std430, binding = 2) writeonly buffer MBuf { int d_bucket_m[]; };
-
-layout(push_constant) uniform Push {
-    int M;
-    int w;
-    int log2_win;
-    int win_mask;
-    int nw_mask;
-} pc;
-
-void main() {
-    int m = int(gl_GlobalInvocationID.x);
+        }"""
+            scatter_body = """
     if (m >= pc.M) return;
     int first = d_first[m];
     int w0 = first >> pc.log2_win;
@@ -508,6 +447,269 @@ void main() {
         int w1 = (w0 + 1) & pc.nw_mask;
         int p1 = atomicAdd(d_bucket_counts[w1], 1);
         d_bucket_m[p1] = m;
+    }"""
+
+        out[f"nufft_bucket_count{suffix}"] = {
+            "source": hdr
+            + f"""
+layout(constant_id = 0) const uint WG_SIZE       = 128u;
+layout(constant_id = 1) const uint USE_SMEM_HIST = 0u;
+layout(constant_id = 2) const uint HIST_BINS     = 1u;
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer FirstBuf {{ int d_first[]; }};
+layout(std430, binding = 1) buffer CountBuf {{ int d_bucket_counts[]; }};
+
+layout(push_constant) uniform Push {{
+    int M;
+    int w;
+    int log2_win;
+    int win_mask;
+    int nw_mask;
+}} pc;
+
+shared int l_hist[HIST_BINS];
+
+void main() {{
+    int m = int(gl_GlobalInvocationID.x);
+    if (USE_SMEM_HIST != 0u) {{
+        int tid = int(gl_LocalInvocationID.x);
+        for (int i = tid; i < int(HIST_BINS); i += int(WG_SIZE)) {{
+            l_hist[i] = 0;
+        }}
+        barrier();
+        if (m < pc.M) {{
+            int first = d_first[m];
+            int w0 = first >> pc.log2_win;
+            atomicAdd(l_hist[w0], 1);
+            if ((first & pc.win_mask) + pc.w > (pc.win_mask + 1)) {{
+                int w1 = (w0 + 1) & pc.nw_mask;
+                atomicAdd(l_hist[w1], 1);
+            }}
+        }}
+        barrier();
+        for (int i = tid; i < int(HIST_BINS); i += int(WG_SIZE)) {{
+            int c = l_hist[i];
+            if (c != 0) atomicAdd(d_bucket_counts[i], c);
+        }}
+    }} else {{
+{global_count_body}
+    }}
+}}
+""",
+            "check_nocontract": False,
+        }
+
+        out[f"nufft_bucket_scatter{suffix}"] = {
+            "source": hdr
+            + f"""
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer FirstBuf {{ int d_first[]; }};
+layout(std430, binding = 1) buffer CountBuf {{ int d_bucket_counts[]; }};
+layout(std430, binding = 2) writeonly buffer MBuf {{ int d_bucket_m[]; }};
+
+layout(push_constant) uniform Push {{
+    int M;
+    int w;
+    int log2_win;
+    int win_mask;
+    int nw_mask;
+}} pc;
+
+void main() {{
+    int m = int(gl_GlobalInvocationID.x);
+{scatter_body}
+}}
+""",
+            "check_nocontract": False,
+        }
+
+    out["nufft_bucket_scan"] = {
+        "source": glsl_header()
+        + """
+layout(constant_id = 0) const uint EMIT_TASKS = 0u;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer CountBuf           { int   d_bucket_counts[]; };
+layout(std430, binding = 1) buffer OffBuf             { int   d_bucket_off[]; };
+layout(std430, binding = 2) writeonly buffer TaskBuf  { uvec4 d_tasks[]; };
+layout(std430, binding = 3) writeonly buffer RedBuf   { uvec4 d_reduce_wins[]; };
+layout(std430, binding = 4) writeonly buffer IndBuf   { uint  d_ind[]; };
+
+layout(push_constant) uniform Push {
+    int num_wins;
+    int chunk_cap;
+    int target_tasks;
+    int max_tasks;
+    int max_part_slots;
+} pc;
+
+shared int l_scan[256];
+shared int l_scan2[256];
+shared int l_scan3[256];
+shared int l_running;
+shared int l_active;
+shared int l_max_cnt;
+shared int l_eff_chunk;
+shared int l_task_run;
+shared int l_part_run;
+shared int l_red_run;
+
+void main() {
+    int tid = int(gl_LocalInvocationID.x);
+    if (tid == 0) {
+        l_running = 0;
+        l_active = 0;
+        l_max_cnt = 0;
+    }
+    barrier();
+
+    for (int base = 0; base < pc.num_wins; base += 256) {
+        int wi = base + tid;
+        int val = (wi < pc.num_wins) ? d_bucket_counts[wi] : 0;
+        l_scan[tid] = val;
+        l_scan2[tid] = (val > 0) ? 1 : 0;
+        l_scan3[tid] = val;
+        barrier();
+        for (int off = 1; off < 256; off <<= 1) {
+            int add1 = (tid >= off) ? l_scan[tid - off] : 0;
+            int add2 = (tid >= off) ? l_scan2[tid - off] : 0;
+            int mx   = (tid >= off) ? l_scan3[tid - off] : 0;
+            barrier();
+            l_scan[tid]  += add1;
+            l_scan2[tid] += add2;
+            l_scan3[tid]  = max(l_scan3[tid], mx);
+            barrier();
+        }
+        int incl = l_scan[tid];
+        int pref = incl - val;
+        int run = l_running;
+        if (wi < pc.num_wins) {
+            d_bucket_off[wi] = run + pref;
+            d_bucket_counts[wi] = run + pref;
+        }
+        int last_tid = min(256, pc.num_wins - base) - 1;
+        barrier();
+        if (tid == last_tid) {
+            l_running = run + incl;
+            l_active += l_scan2[last_tid];
+            l_max_cnt = max(l_max_cnt, l_scan3[last_tid]);
+        }
+        barrier();
+    }
+    if (tid == 0) {
+        d_bucket_off[pc.num_wins] = l_running;
+    }
+    if (EMIT_TASKS == 0u || pc.max_tasks <= 0) {
+        return;
+    }
+
+    barrier();
+    if (tid == 0) {
+        int total_ent = l_running;
+        int act_wins  = l_active;
+        int eff = (pc.chunk_cap > 0) ? pc.chunk_cap : 256;
+        if (act_wins > 0 && act_wins < pc.target_tasks && total_ent > 0) {
+            int des = total_ent / pc.target_tasks;
+            if (des < eff) eff = des;
+        }
+        if (eff < 64) eff = 64;
+        if (eff > 512) eff = 512;
+        if (act_wins >= pc.max_tasks || pc.max_part_slots < 2) {
+            eff = total_ent + 1;
+        } else if (total_ent > 0) {
+            int cap_tasks = pc.max_tasks - act_wins;
+            int cap_slots = min(pc.max_part_slots, cap_tasks);
+            if (cap_slots <= 0) {
+                eff = total_ent + 1;
+            } else {
+                while (eff < 512 && ((total_ent / eff) + act_wins) > cap_slots) {
+                    eff <<= 1;
+                }
+                if (((total_ent / eff) + act_wins) > cap_slots) {
+                    eff = total_ent + 1;
+                }
+            }
+        }
+        l_eff_chunk = eff;
+        l_task_run = 0;
+        l_part_run = 0;
+        l_red_run = 0;
+    }
+    barrier();
+
+    int eff_chunk = l_eff_chunk;
+    for (int base = 0; base < pc.num_wins; base += 256) {
+        int wi = base + tid;
+        int off0 = (wi < pc.num_wins) ? d_bucket_off[wi] : 0;
+        int cnt  = (wi < pc.num_wins) ? (d_bucket_off[wi + 1] - off0) : 0;
+        int n_t = 0;
+        int n_p = 0;
+        int n_r = 0;
+        if (cnt > 0) {
+            if (cnt <= eff_chunk) {
+                n_t = 1;
+            } else {
+                n_t = (cnt + eff_chunk - 1) / eff_chunk;
+                n_p = n_t;
+                n_r = 1;
+            }
+        }
+        l_scan[tid] = n_t;
+        l_scan2[tid] = n_p;
+        l_scan3[tid] = n_r;
+        barrier();
+        for (int off = 1; off < 256; off <<= 1) {
+            int a1 = (tid >= off) ? l_scan[tid - off] : 0;
+            int a2 = (tid >= off) ? l_scan2[tid - off] : 0;
+            int a3 = (tid >= off) ? l_scan3[tid - off] : 0;
+            barrier();
+            l_scan[tid] += a1;
+            l_scan2[tid] += a2;
+            l_scan3[tid] += a3;
+            barrier();
+        }
+        int it1 = l_scan[tid],  pt1 = l_task_run + (it1 - n_t);
+        int it2 = l_scan2[tid], pt2 = l_part_run + (it2 - n_p);
+        int it3 = l_scan3[tid], pt3 = l_red_run  + (it3 - n_r);
+
+        if (wi < pc.num_wins && n_t > 0) {
+            if (n_p == 0 || pt2 + n_p > pc.max_part_slots || pt1 + n_t > pc.max_tasks) {
+                if (pt1 < pc.max_tasks) {
+                    d_tasks[pt1] = uvec4(uint(wi), uint(off0), uint(off0 + cnt), 0xffffffffu);
+                }
+            } else {
+                int step = (cnt + n_t - 1) / n_t;
+                for (int c = 0; c < n_t; ++c) {
+                    int s0 = off0 + c * step;
+                    int s1 = min(off0 + cnt, s0 + step);
+                    d_tasks[pt1 + c] = uvec4(uint(wi), uint(s0), uint(s1), uint(pt2 + c));
+                }
+                d_reduce_wins[pt3] = uvec4(uint(wi), uint(pt2), uint(n_t), 0u);
+            }
+        }
+
+        int last_tid = min(256, pc.num_wins - base) - 1;
+        barrier();
+        if (tid == last_tid) {
+            l_task_run += it1;
+            l_part_run += it2;
+            l_red_run  += it3;
+        }
+        barrier();
+    }
+
+    if (tid == 0) {
+        uint nt = uint(min(l_task_run, pc.max_tasks));
+        uint nr = uint(min(l_red_run, pc.max_tasks));
+        d_ind[0] = nt; d_ind[1] = 1u; d_ind[2] = 1u; d_ind[3] = 0u;
+        d_ind[4] = nt; d_ind[5] = 1u; d_ind[6] = 1u; d_ind[7] = 0u;
+        d_ind[8] = nr; d_ind[9] = 1u; d_ind[10] = 1u; d_ind[11] = 0u;
+        d_ind[12] = nt;
+        d_ind[13] = nr;
+        d_ind[14] = uint(l_part_run);
+        d_ind[15] = uint(eff_chunk);
     }
 }
 """,
@@ -517,19 +719,30 @@ void main() {
     out["nufft_bucket_sort"] = {
         "source": glsl_header()
         + """
+layout(constant_id = 0) const uint WG_SIZE = 128u;
+layout(constant_id = 1) const uint USE_TASK_LIST = 0u;
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
-layout(std430, binding = 0) readonly buffer OffBuf { int d_bucket_off[]; };
-layout(std430, binding = 1) buffer MBuf { int d_bucket_m[]; };
+layout(std430, binding = 0) readonly buffer OffBuf  { int d_bucket_off[]; };
+layout(std430, binding = 1) buffer MBuf             { int d_bucket_m[]; };
+layout(std430, binding = 2) readonly buffer TaskBuf { uvec4 d_tasks[]; };
 
 shared int l_idx[512];
 
 void main() {
-    int win  = int(gl_WorkGroupID.x);
+    int wg   = int(gl_WorkGroupID.x);
     int tid  = int(gl_LocalInvocationID.x);
     int wg_n = int(gl_WorkGroupSize.x);
-    int off  = d_bucket_off[win];
-    int cnt  = d_bucket_off[win + 1] - off;
+    int off;
+    int cnt;
+    if (USE_TASK_LIST != 0u) {
+        uvec4 t = d_tasks[wg];
+        off = int(t.y);
+        cnt = int(t.z - t.y);
+    } else {
+        off = d_bucket_off[wg];
+        cnt = d_bucket_off[wg + 1] - off;
+    }
     if (cnt <= 1 || cnt > 512) return;
 
     int p2 = 1;
@@ -759,14 +972,19 @@ shared {d["smem_pair_t"]} l_sy[SMEM_SY_ELEMS];
         uint b1_out = b0_out + 1u;
         bool v0 = (b0_out < pc.chunk_bs);
         bool v1 = (b1_out < pc.chunk_bs);
-        uint dst0 = km_off + b0_out * uint(pc.nfft) + uint(win_lo);
-        uint dst1 = km_off + b1_out * uint(pc.nfft) + uint(win_lo);
+        uint dst0 = out_is_part ? ((part_slot * pc.chunk_bs + b0_out) * uint(pc.win_elems)) : (km_off + b0_out * uint(pc.nfft) + uint(win_lo));
+        uint dst1 = out_is_part ? ((part_slot * pc.chunk_bs + b1_out) * uint(pc.win_elems)) : (km_off + b1_out * uint(pc.nfft) + uint(win_lo));
         for (int n = tid; n < pc.win_elems; n += int(WG_SIZE)) {
             uvec2 gp = l_grid[g_off + n];
             uint u0, u1;
             f16x2_pack_pair_u32(u32_to_f16x2(gp.x), u32_to_f16x2(gp.y), u0, u1);
-            if (v0) d_fft_buf[dst0 + uint(n)] = u0;
-            if (v1) d_fft_buf[dst1 + uint(n)] = u1;
+            if (out_is_part) {
+                if (v0) d_part_tiles[dst0 + uint(n)] = u0;
+                if (v1) d_part_tiles[dst1 + uint(n)] = u1;
+            } else {
+                if (v0) d_fft_buf[dst0 + uint(n)] = u0;
+                if (v1) d_fft_buf[dst1 + uint(n)] = u1;
+            }
         }"""
         else:  # f
             store_sy = "                    l_sy[sy_slot] = vec2(sy_re, sy_im);"
@@ -783,9 +1001,10 @@ shared {d["smem_pair_t"]} l_sy[SMEM_SY_ELEMS];
             red_pair_code = """
                         l_grid[dst_off + n] += l_grid[src_off + n];"""
             wb_code = """
-        uint dst = km_off + bp_out * uint(pc.nfft) + uint(win_lo);
+        uint dst = out_is_part ? ((part_slot * pc.chunk_bs + bp_out) * uint(pc.win_elems)) : (km_off + bp_out * uint(pc.nfft) + uint(win_lo));
         for (int n = tid; n < pc.win_elems; n += int(WG_SIZE)) {
-            d_fft_buf[dst + uint(n)] = l_grid[g_off + n];
+            if (out_is_part) d_part_tiles[dst + uint(n)] = l_grid[g_off + n];
+            else             d_fft_buf[dst + uint(n)]    = l_grid[g_off + n];
         }"""
     else:
         smem_decl = f"""
@@ -808,11 +1027,13 @@ shared {d["real_t"]} l_sy_im[SMEM_SY_ELEMS];
                         l_re[dst_off + n] = df_add(l_re[dst_off + n], l_re[src_off + n]);
                         l_im[dst_off + n] = df_add(l_im[dst_off + n], l_im[src_off + n]);"""
             wb_code = """
-        uint dst = km_off + bp_out * uint(pc.nfft) + uint(win_lo);
+        uint dst = out_is_part ? ((part_slot * pc.chunk_bs + bp_out) * uint(pc.win_elems)) : (km_off + bp_out * uint(pc.nfft) + uint(win_lo));
         for (int n = tid; n < pc.win_elems; n += int(WG_SIZE)) {
             df_t gr = l_re[g_off + n];
             df_t gi = l_im[g_off + n];
-            d_fft_buf[dst + uint(n)] = vec4(gr.x, gr.y, gi.x, gi.y);
+            vec4 pv = vec4(gr.x, gr.y, gi.x, gi.y);
+            if (out_is_part) d_part_tiles[dst + uint(n)] = pv;
+            else             d_fft_buf[dst + uint(n)]    = pv;
         }"""
         else:  # d
             accum_code = """
@@ -824,9 +1045,11 @@ shared {d["real_t"]} l_sy_im[SMEM_SY_ELEMS];
                         l_re[dst_off + n] += l_re[src_off + n];
                         l_im[dst_off + n] += l_im[src_off + n];"""
             wb_code = """
-        uint dst = km_off + bp_out * uint(pc.nfft) + uint(win_lo);
+        uint dst = out_is_part ? ((part_slot * pc.chunk_bs + bp_out) * uint(pc.win_elems)) : (km_off + bp_out * uint(pc.nfft) + uint(win_lo));
         for (int n = tid; n < pc.win_elems; n += int(WG_SIZE)) {
-            d_fft_buf[dst + uint(n)] = dvec2(l_re[g_off + n], l_im[g_off + n]);
+            dvec2 pv = dvec2(l_re[g_off + n], l_im[g_off + n]);
+            if (out_is_part) d_part_tiles[dst + uint(n)] = pv;
+            else             d_fft_buf[dst + uint(n)]    = pv;
         }"""
 
     src = (
@@ -845,16 +1068,19 @@ layout(constant_id = 9)  const uint SMEM_SY_ELEMS   = 288u;
 layout(constant_id = 10) const uint SMEM_W_ELEMS    = 256u;
 layout(constant_id = 11) const uint MULTIPASS       = 0u;
 layout(constant_id = 12) const uint SPLIT_M         = 1u;
+layout(constant_id = 14) const uint USE_TASK_LIST   = 0u;
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
-layout(std430, binding = 0) readonly  buffer WBuf     {{ {d["sc_t"]}  d_weights[]; }};
-layout(std430, binding = 1) readonly  buffer FirstBuf {{ int          d_first[]; }};
-layout(std430, binding = 2) readonly  buffer ShiftBuf {{ {d["buf_t"]} d_shift[]; }};
-layout(std430, binding = 3) readonly  buffer OffBuf   {{ int          d_bucket_off[]; }};
-layout(std430, binding = 4) readonly  buffer MBuf     {{ int          d_bucket_m[]; }};
-layout(std430, binding = 5) readonly  buffer YBuf     {{ {d["buf_t"]} d_y[]; }};
-layout(std430, binding = 6) writeonly buffer FftBuf   {{ {d["buf_t"]} d_fft_buf[]; }};
+layout(std430, binding = 0) readonly  buffer WBuf      {{ {d["sc_t"]}  d_weights[]; }};
+layout(std430, binding = 1) readonly  buffer FirstBuf  {{ int          d_first[]; }};
+layout(std430, binding = 2) readonly  buffer ShiftBuf  {{ {d["buf_t"]} d_shift[]; }};
+layout(std430, binding = 3) readonly  buffer OffBuf    {{ int          d_bucket_off[]; }};
+layout(std430, binding = 4) readonly  buffer MBuf      {{ int          d_bucket_m[]; }};
+layout(std430, binding = 5) readonly  buffer YBuf      {{ {d["buf_t"]} d_y[]; }};
+layout(std430, binding = 6) writeonly buffer FftBuf    {{ {d["buf_t"]} d_fft_buf[]; }};
+layout(std430, binding = 7) readonly  buffer TaskBuf   {{ uvec4        d_tasks[]; }};
+layout(std430, binding = 8) writeonly buffer PartBuf   {{ {d["buf_t"]} d_part_tiles[]; }};
 
 layout(push_constant) uniform Push {{
     int  M;
@@ -875,9 +1101,35 @@ shared {d["sc_t"]} l_w[SMEM_W_ELEMS];
 void main() {{
     int tid = int(gl_LocalInvocationID.x);
     uint wg_id = gl_WorkGroupID.x;
-    uint nw_mask = uint(pc.num_wins - 1);
-    uint b_group = wg_id >> uint(pc.log2_nw);
-    int win = int(wg_id & nw_mask);
+    uint b_group;
+    int win;
+    int p_start;
+    int p_end;
+    uint part_slot = 0xffffffffu;
+    uint km = 0u;
+    if (USE_TASK_LIST != 0u) {{
+        uvec4 t = d_tasks[wg_id];
+        win = int(t.x);
+        p_start = int(t.y);
+        p_end = int(t.z);
+        part_slot = t.w;
+        b_group = gl_WorkGroupID.y;
+    }} else {{
+        uint nw_mask = uint(pc.num_wins - 1);
+        b_group = wg_id >> uint(pc.log2_nw);
+        win = int(wg_id & nw_mask);
+        p_start = (pc.num_wins == 1) ? 0 : d_bucket_off[win];
+        p_end   = (pc.num_wins == 1) ? pc.M : d_bucket_off[win + 1];
+        km = gl_WorkGroupID.y;
+        if (pc.k_m_splits > 1u) {{
+            int total_p = p_end - p_start;
+            int chunk_p = (total_p + int(pc.k_m_splits) - 1) / int(pc.k_m_splits);
+            int my_lo = p_start + int(km) * chunk_p;
+            p_end = min(p_end, my_lo + chunk_p);
+            p_start = min(my_lo, p_end);
+        }}
+    }}
+    bool out_is_part = (USE_TASK_LIST != 0u) && (part_slot != 0xffffffffu);
     int win_lo = win * pc.win_elems;
 
     int lane_b = tid >> int(LOG2_TJ);
@@ -897,16 +1149,6 @@ void main() {{
     }}
     barrier();
 
-    int p_start = (pc.num_wins == 1) ? 0 : d_bucket_off[win];
-    int p_end   = (pc.num_wins == 1) ? pc.M : d_bucket_off[win + 1];
-    uint km = gl_WorkGroupID.y;
-    if (pc.k_m_splits > 1u) {{
-        int total_p = p_end - p_start;
-        int chunk_p = (total_p + int(pc.k_m_splits) - 1) / int(pc.k_m_splits);
-        int my_lo = p_start + int(km) * chunk_p;
-        p_end = min(p_end, my_lo + chunk_p);
-        p_start = min(my_lo, p_end);
-    }}
     uint km_off = km * pc.dst_km_stride;
 
     for (int p_base = p_start; p_base < p_end; p_base += int(TILE_M)) {{
@@ -1121,8 +1363,8 @@ void reg_acc_update(int q_idx, inout {d["real_t"]} acc_re[{q_val}], inout {d["re
             "        uint b1_out = b0_out + 1u;",
             "        bool v0 = (b0_out < pc.chunk_bs);",
             "        bool v1 = (b1_out < pc.chunk_bs);",
-            "        uint dst0 = km_off + b0_out * uint(pc.nfft) + uint(win_lo);",
-            "        uint dst1 = km_off + b1_out * uint(pc.nfft) + uint(win_lo);",
+            "        uint dst0 = out_is_part ? ((part_slot * pc.chunk_bs + b0_out) * uint(pc.win_elems)) : (km_off + b0_out * uint(pc.nfft) + uint(win_lo));",
+            "        uint dst1 = out_is_part ? ((part_slot * pc.chunk_bs + b1_out) * uint(pc.win_elems)) : (km_off + b1_out * uint(pc.nfft) + uint(win_lo));",
         ]
         wb_lines.extend(hdr_wb)
         for qi in range(q_val):
@@ -1130,8 +1372,13 @@ void reg_acc_update(int q_idx, inout {d["real_t"]} acc_re[{q_val}], inout {d["re
                 [
                     f"        {{ uint u0, u1; f16x2_pack_pair_u32(acc_re[{qi}], acc_im[{qi}], u0, u1);",
                     f"          uint off_n = uint({qi}) * T_J + uint(lane_t);",
-                    "          if (v0) d_fft_buf[dst0 + off_n] = u0;",
-                    "          if (v1) d_fft_buf[dst1 + off_n] = u1; }",
+                    "          if (out_is_part) {",
+                    "              if (v0) d_part_tiles[dst0 + off_n] = u0;",
+                    "              if (v1) d_part_tiles[dst1 + off_n] = u1;",
+                    "          } else {",
+                    "              if (v0) d_fft_buf[dst0 + off_n] = u0;",
+                    "              if (v1) d_fft_buf[dst1 + off_n] = u1;",
+                    "          } }",
                 ]
             )
         for qi in range(q_val):
@@ -1146,8 +1393,19 @@ void reg_acc_update(int q_idx, inout {d["real_t"]} acc_re[{q_val}], inout {d["re
             red_wb_lines.append("            uint u0, u1;")
             red_wb_lines.append(f"            f16x2_pack_pair_u32(acc_re[{qi}], acc_im[{qi}], u0, u1);")
             red_wb_lines.append(f"            uint off_n = uint({qi}) * T_J + uint(lane_t);")
-            red_wb_lines.append("            if (b0_out < pc.chunk_bs) d_fft_buf[km_off + b0_out * uint(pc.nfft) + uint(win_lo) + off_n] = u0;")
-            red_wb_lines.append("            if (b1_out < pc.chunk_bs) d_fft_buf[km_off + b1_out * uint(pc.nfft) + uint(win_lo) + off_n] = u1;")
+            red_wb_lines.append(
+                "            uint dst0 = out_is_part ? ((part_slot * pc.chunk_bs + b0_out) * uint(pc.win_elems)) : (km_off + b0_out * uint(pc.nfft) + uint(win_lo));"
+            )
+            red_wb_lines.append(
+                "            uint dst1 = out_is_part ? ((part_slot * pc.chunk_bs + b1_out) * uint(pc.win_elems)) : (km_off + b1_out * uint(pc.nfft) + uint(win_lo));"
+            )
+            red_wb_lines.append("            if (out_is_part) {")
+            red_wb_lines.append("                if (b0_out < pc.chunk_bs) d_part_tiles[dst0 + off_n] = u0;")
+            red_wb_lines.append("                if (b1_out < pc.chunk_bs) d_part_tiles[dst1 + off_n] = u1;")
+            red_wb_lines.append("            } else {")
+            red_wb_lines.append("                if (b0_out < pc.chunk_bs) d_fft_buf[dst0 + off_n] = u0;")
+            red_wb_lines.append("                if (b1_out < pc.chunk_bs) d_fft_buf[dst1 + off_n] = u1;")
+            red_wb_lines.append("            }")
             red_wb_lines.append("        }")
             if qi + 1 < q_val:
                 red_wb_lines.append("        barrier();")
@@ -1165,9 +1423,12 @@ void reg_acc_update(int q_idx, inout {d["real_t"]} acc_re[{q_val}], inout {d["re
             def pack_expr(qi):
                 return f"dvec2(acc_re[{qi}], acc_im[{qi}])"
 
-        wb_lines.append("        uint dst = km_off + my_bp * uint(pc.nfft) + uint(win_lo);")
+        wb_lines.append(
+            "        uint dst = out_is_part ? ((part_slot * pc.chunk_bs + my_bp) * uint(pc.win_elems)) : (km_off + my_bp * uint(pc.nfft) + uint(win_lo));"
+        )
         for qi in range(q_val):
-            wb_lines.append(f"        d_fft_buf[dst + uint({qi}) * T_J + uint(lane_t)] = {pack_expr(qi)};")
+            wb_lines.append(f"        if (out_is_part) d_part_tiles[dst + uint({qi}) * T_J + uint(lane_t)] = {pack_expr(qi)};")
+            wb_lines.append(f"        else             d_fft_buf[dst + uint({qi}) * T_J + uint(lane_t)]    = {pack_expr(qi)};")
         for qi in range(q_val):
             red_wb_lines.append(red_store(qi))
             red_wb_lines.append("        barrier();")
@@ -1176,8 +1437,11 @@ void reg_acc_update(int q_idx, inout {d["real_t"]} acc_re[{q_val}], inout {d["re
             red_wb_lines.append("                int ridx = (ms * eff_b_slots + eff_lane_b) * int(T_J) + lane_t;")
             red_wb_lines.append(red_add(qi))
             red_wb_lines.append("            }")
-            red_wb_lines.append("            uint dst = km_off + my_bp * uint(pc.nfft) + uint(win_lo);")
-            red_wb_lines.append(f"            d_fft_buf[dst + uint({qi}) * T_J + uint(lane_t)] = {pack_expr(qi)};")
+            red_wb_lines.append(
+                "            uint dst = out_is_part ? ((part_slot * pc.chunk_bs + my_bp) * uint(pc.win_elems)) : (km_off + my_bp * uint(pc.nfft) + uint(win_lo));"
+            )
+            red_wb_lines.append(f"            if (out_is_part) d_part_tiles[dst + uint({qi}) * T_J + uint(lane_t)] = {pack_expr(qi)};")
+            red_wb_lines.append(f"            else             d_fft_buf[dst + uint({qi}) * T_J + uint(lane_t)]    = {pack_expr(qi)};")
             red_wb_lines.append("        }")
             if qi + 1 < q_val:
                 red_wb_lines.append("        barrier();")
@@ -1199,6 +1463,7 @@ layout(constant_id = 10) const uint SMEM_W_ELEMS   = 256u;
 layout(constant_id = 11) const uint MULTIPASS      = 0u;
 layout(constant_id = 12) const uint SPLIT_M        = 1u;
 layout(constant_id = 13) const uint SMEM_RED_ELEMS = 1u;
+layout(constant_id = 14) const uint USE_TASK_LIST  = 0u;
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
@@ -1209,6 +1474,8 @@ layout(std430, binding = 3) readonly  buffer OffBuf   {{ int          d_bucket_o
 layout(std430, binding = 4) readonly  buffer MBuf     {{ int          d_bucket_m[]; }};
 layout(std430, binding = 5) readonly  buffer YBuf     {{ {d["buf_t"]} d_y[]; }};
 layout(std430, binding = 6) writeonly buffer FftBuf   {{ {d["buf_t"]} d_fft_buf[]; }};
+layout(std430, binding = 7) readonly  buffer TaskBuf  {{ uvec4        d_tasks[]; }};
+layout(std430, binding = 8) writeonly buffer PartBuf  {{ {d["buf_t"]} d_part_tiles[]; }};
 
 layout(push_constant) uniform Push {{
     int  M;
@@ -1231,9 +1498,35 @@ shared {d["sc_t"]} l_w[SMEM_W_ELEMS];
 void main() {{
     int tid = int(gl_LocalInvocationID.x);
     uint wg_id = gl_WorkGroupID.x;
-    uint nw_mask = uint(pc.num_wins - 1);
-    uint b_group = wg_id >> uint(pc.log2_nw);
-    int win = int(wg_id & nw_mask);
+    uint b_group;
+    int win;
+    int p_start;
+    int p_end;
+    uint part_slot = 0xffffffffu;
+    uint km = 0u;
+    if (USE_TASK_LIST != 0u) {{
+        uvec4 t = d_tasks[wg_id];
+        win = int(t.x);
+        p_start = int(t.y);
+        p_end = int(t.z);
+        part_slot = t.w;
+        b_group = gl_WorkGroupID.y;
+    }} else {{
+        uint nw_mask = uint(pc.num_wins - 1);
+        b_group = wg_id >> uint(pc.log2_nw);
+        win = int(wg_id & nw_mask);
+        p_start = (pc.num_wins == 1) ? 0 : d_bucket_off[win];
+        p_end   = (pc.num_wins == 1) ? pc.M : d_bucket_off[win + 1];
+        km = gl_WorkGroupID.y;
+        if (pc.k_m_splits > 1u) {{
+            int total_p = p_end - p_start;
+            int chunk_p = (total_p + int(pc.k_m_splits) - 1) / int(pc.k_m_splits);
+            int my_lo = p_start + int(km) * chunk_p;
+            p_end = min(p_end, my_lo + chunk_p);
+            p_start = min(my_lo, p_end);
+        }}
+    }}
+    bool out_is_part = (USE_TASK_LIST != 0u) && (part_slot != 0xffffffffu);
     int win_lo = win * pc.win_elems;
 
     int lane_b = tid >> int(LOG2_TJ);
@@ -1251,16 +1544,6 @@ void main() {{
     {d["real_t"]} acc_im[{q_val}];
 {init_acc}
 
-    int p_start = (pc.num_wins == 1) ? 0 : d_bucket_off[win];
-    int p_end   = (pc.num_wins == 1) ? pc.M : d_bucket_off[win + 1];
-    uint km = gl_WorkGroupID.y;
-    if (pc.k_m_splits > 1u) {{
-        int total_p = p_end - p_start;
-        int chunk_p = (total_p + int(pc.k_m_splits) - 1) / int(pc.k_m_splits);
-        int my_lo = p_start + int(km) * chunk_p;
-        p_end = min(p_end, my_lo + chunk_p);
-        p_start = min(my_lo, p_end);
-    }}
     uint km_off = km * pc.dst_km_stride;
 
     for (int p_base = p_start; p_base < p_end; p_base += int(TILE_M)) {{
@@ -1867,6 +2150,176 @@ void main() {{
     return {"source": src, "check_nocontract": check_nc}
 
 
+def _gen_reduce_part(prec: str) -> dict:
+    """Reduce variable-K partial window tiles (Option 2a) directly into d_fft_buf."""
+    if prec == "h":
+        hdr = glsl_header("h", fp16_storage=True)
+        buf_t, check_nc = "uint", False
+        body = """
+        vec2 acc = vec2(0.0f);
+        for (uint c = 0u; c < n_chunks; ++c) {
+            uint u = d_part_tiles[((first_slot + c) * bs_stride + b) * win_e + n];
+            acc += unpackHalf2x16(u);
+        }
+        d_fft_buf[b * uint(pc.nfft) + win * win_e + n] = packHalf2x16(acc);"""
+    elif prec == "f":
+        hdr = glsl_header("f")
+        buf_t, check_nc = "vec2", False
+        body = """
+        vec2 acc = vec2(0.0f);
+        for (uint c = 0u; c < n_chunks; ++c) {
+            acc += d_part_tiles[((first_slot + c) * bs_stride + b) * win_e + n];
+        }
+        d_fft_buf[b * uint(pc.nfft) + win * win_e + n] = acc;"""
+    elif prec == "df":
+        hdr = glsl_header("df") + glsl_df_math()
+        buf_t, check_nc = "vec4", True
+        body = """
+        df_t ar = vec2(0.0f, 0.0f), ai = vec2(0.0f, 0.0f);
+        for (uint c = 0u; c < n_chunks; ++c) {
+            vec4 v = d_part_tiles[((first_slot + c) * bs_stride + b) * win_e + n];
+            ar = df_add(ar, v.xy);
+            ai = df_add(ai, v.zw);
+        }
+        d_fft_buf[b * uint(pc.nfft) + win * win_e + n] = vec4(ar.x, ar.y, ai.x, ai.y);"""
+    else:
+        hdr = glsl_header("d")
+        buf_t, check_nc = "dvec2", False
+        body = """
+        dvec2 acc = dvec2(0.0lf, 0.0lf);
+        for (uint c = 0u; c < n_chunks; ++c) {
+            acc += d_part_tiles[((first_slot + c) * bs_stride + b) * win_e + n];
+        }
+        d_fft_buf[b * uint(pc.nfft) + win * win_e + n] = acc;"""
+
+    src = (
+        hdr
+        + f"""
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly  buffer RedBuf  {{ uvec4    d_reduce_wins[]; }};
+layout(std430, binding = 1) readonly  buffer PartBuf {{ {buf_t}  d_part_tiles[]; }};
+layout(std430, binding = 2) writeonly buffer FftBuf  {{ {buf_t}  d_fft_buf[]; }};
+
+layout(push_constant) uniform Push {{
+    int  nfft;
+    int  win_elems;
+    uint bs_stride;
+}} pc;
+
+void main() {{
+    uvec4 rt = d_reduce_wins[gl_WorkGroupID.x];
+    uint win = rt.x;
+    uint first_slot = rt.y;
+    uint n_chunks = rt.z;
+    uint b = gl_WorkGroupID.y;
+    uint win_e = uint(pc.win_elems);
+    uint bs_stride = pc.bs_stride;
+    for (uint n = gl_LocalInvocationID.x; n < win_e; n += gl_WorkGroupSize.x) {{
+{body}
+    }}
+}}
+"""
+    )
+    return {"source": src, "check_nocontract": check_nc}
+
+
+def _gen_spread_point_atomic(prec: str) -> dict:
+    """Option 2b: point-parallel NUFFT spreading using GL_EXT_shader_atomic_float (f/d)."""
+    assert prec in ("f", "d")
+    is_d = prec == "d"
+    hdr = glsl_header(prec, atomic_f32=(not is_d), atomic_f64=is_d)
+    real_t = "double" if is_d else "float"
+    buf_t = "dvec2" if is_d else "vec2"
+    fma_fn = "fma"
+
+    src = (
+        hdr
+        + f"""
+layout(constant_id = 0) const uint WG_SIZE   = 256u;
+layout(constant_id = 1) const uint W_CONST   = 8u;
+layout(constant_id = 2) const uint T_J       = 8u;
+layout(constant_id = 3) const uint LOG2_TJ   = 3u;
+layout(constant_id = 4) const uint MULTIPASS = 0u;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer WBuf      {{ {real_t} d_weights[]; }};
+layout(std430, binding = 1) readonly buffer FirstBuf  {{ int      d_first[]; }};
+layout(std430, binding = 2) readonly buffer ShiftBuf  {{ {buf_t}  d_shift[]; }};
+layout(std430, binding = 3) readonly buffer YBuf      {{ {buf_t}  d_y[]; }};
+layout(std430, binding = 4) buffer          FftScalar {{ {real_t} d_fft_scalar[]; }};
+
+layout(push_constant) uniform Push {{
+    int  M;
+    int  nfft;
+    uint total_M_stride;
+    uint chunk_bs;
+    uint y_offset_elems;
+}} pc;
+
+void main() {{
+    int tid = int(gl_GlobalInvocationID.x);
+    int nfft_mask = pc.nfft - 1;
+    if (T_J == 1u) {{
+        int m = tid;
+        if (m >= pc.M) return;
+        int first = d_first[m];
+        {buf_t} sh = d_shift[m];
+        {real_t} wl[18];
+        uint w_off = uint(m) * W_CONST;
+        for (int j = 0; j < int(W_CONST); ++j) {{
+            wl[j] = d_weights[w_off + uint(j)];
+        }}
+        for (uint b = 0u; b < pc.chunk_bs; ++b) {{
+            {buf_t} yv = d_y[pc.y_offset_elems + b * pc.total_M_stride + uint(m)];
+            {real_t} sy_r = {fma_fn}(yv.x, sh.x, -yv.y * sh.y);
+            {real_t} sy_i = {fma_fn}(yv.x, sh.y,  yv.y * sh.x);
+            uint b_off = b * uint(pc.nfft);
+            for (int j = 0; j < int(W_CONST); ++j) {{
+                uint g = b_off + uint((first + j) & nfft_mask);
+                atomicAdd(d_fft_scalar[2u * g],      sy_r * wl[j]);
+                atomicAdd(d_fft_scalar[2u * g + 1u], sy_i * wl[j]);
+            }}
+        }}
+    }} else {{
+        int m = tid >> int(LOG2_TJ);
+        if (m >= pc.M) return;
+        int lane_t = tid & int(T_J - 1u);
+        int first = d_first[m];
+        {buf_t} sh = d_shift[m];
+        uint w_off = uint(m) * W_CONST;
+        int j0 = lane_t;
+        int j1 = lane_t + int(T_J);
+        bool en0 = (j0 < int(W_CONST));
+        bool en1 = (MULTIPASS != 0u) && (j1 < int(W_CONST));
+        {real_t} w0 = en0 ? d_weights[w_off + uint(j0)] : {real_t}(0.0);
+        {real_t} w1 = en1 ? d_weights[w_off + uint(j1)] : {real_t}(0.0);
+        uint bin0 = uint((first + j0) & nfft_mask);
+        uint bin1 = uint((first + j1) & nfft_mask);
+        for (uint b = 0u; b < pc.chunk_bs; ++b) {{
+            {buf_t} yv = d_y[pc.y_offset_elems + b * pc.total_M_stride + uint(m)];
+            {real_t} sy_r = {fma_fn}(yv.x, sh.x, -yv.y * sh.y);
+            {real_t} sy_i = {fma_fn}(yv.x, sh.y,  yv.y * sh.x);
+            uint b_off = b * uint(pc.nfft);
+            if (en0) {{
+                uint g0 = b_off + bin0;
+                atomicAdd(d_fft_scalar[2u * g0],      sy_r * w0);
+                atomicAdd(d_fft_scalar[2u * g0 + 1u], sy_i * w0);
+            }}
+            if (en1) {{
+                uint g1 = b_off + bin1;
+                atomicAdd(d_fft_scalar[2u * g1],      sy_r * w1);
+                atomicAdd(d_fft_scalar[2u * g1 + 1u], sy_i * w1);
+            }}
+        }}
+    }}
+}}
+"""
+    )
+    return {"source": src, "check_nocontract": False}
+
+
 def generate_nufft_shaders() -> dict[str, dict]:
     shaders: dict[str, dict] = {}
 
@@ -1875,6 +2328,9 @@ def generate_nufft_shaders() -> dict[str, dict]:
         shaders[f"nufft_spread_smem_{prec}"] = _gen_spread_smem(prec)
         shaders[f"nufft_spread_cpu_direct_{prec}"] = _gen_spread_cpu_direct(prec)
         shaders[f"nufft_reduce_grid_{prec}"] = _gen_reduce_grid(prec)
+        shaders[f"nufft_reduce_part_{prec}"] = _gen_reduce_part(prec)
+        if prec in ("f", "d"):
+            shaders[f"nufft_spread_point_atomic_{prec}"] = _gen_spread_point_atomic(prec)
         for q_val in REG_Q_BY_PREC[prec]:
             shaders[f"nufft_spread_reg_{prec}_q{q_val}"] = _gen_spread_reg(prec, q_val)
 

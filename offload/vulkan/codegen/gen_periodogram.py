@@ -1251,7 +1251,7 @@ void main() {{
 def _gen_fastchi2_lev(prec: str, exact_deg: int, mode: str) -> dict:
     """mode: 'unrolled' (exact_deg 2..5 in registers), 'smem' (d>=6 bank-conflict-free SoA SMEM), 'large' (global scratch)."""
     p = _solve_prec_macros(prec)
-    items_expr = "pc.nout >> 1" if prec == "h" else "pc.nout"
+    items_expr = "pc.nout >> 1" if prec == "h" else "((SPEC_FLAT != 0u) ? pc.Nf : pc.nout)"
     slot_expr = "local_i << 1" if prec == "h" else "local_i"
 
     if mode == "unrolled":
@@ -1288,9 +1288,14 @@ def _gen_fastchi2_lev(prec: str, exact_deg: int, mode: str) -> dict:
     elif prec == "df":
         norder_splat = "vec2(float(norder), 0.0f)"
         emit_out = """
-    int slot_p = nufft1_compact_idx_to_slot(slot_i, mode43);
-    int nat_k = nufft1_slot_to_natural_idx(slot_p, pc.log_nfft, pc.nfft, pc.output_shift);
-    int gf = (pc.b_start + b) * pc.nout + nat_k;
+    int gf;
+    if (SPEC_FLAT != 0u) {
+        gf = local_i;
+    } else {
+        int slot_p = nufft1_compact_idx_to_slot(slot_i, mode43);
+        int nat_k = nufft1_slot_to_natural_idx(slot_p, pc.log_nfft, pc.nfft, pc.output_shift);
+        gf = (pc.b_start + b) * pc.nout + nat_k;
+    }
     if (gf < pc.Nf) {
         float cd_f = cond_den.x + cond_den.y;
         float cb_f_raw = cond_bound.x + cond_bound.y;
@@ -1309,9 +1314,14 @@ def _gen_fastchi2_lev(prec: str, exact_deg: int, mode: str) -> dict:
     elif prec == "f":
         norder_splat = "float(norder)"
         emit_out = """
-    int slot_p = nufft1_compact_idx_to_slot(slot_i, mode43);
-    int nat_k = nufft1_slot_to_natural_idx(slot_p, pc.log_nfft, pc.nfft, pc.output_shift);
-    int gf = (pc.b_start + b) * pc.nout + nat_k;
+    int gf;
+    if (SPEC_FLAT != 0u) {
+        gf = local_i;
+    } else {
+        int slot_p = nufft1_compact_idx_to_slot(slot_i, mode43);
+        int nat_k = nufft1_slot_to_natural_idx(slot_p, pc.log_nfft, pc.nfft, pc.output_shift);
+        gf = (pc.b_start + b) * pc.nout + nat_k;
+    }
     if (gf < pc.Nf) {
         float cb_clean = (!(cond_den > 0.0f) || !f_is_finite(cond_bound) || cond_bound < 1.0f) ? f_inf() : cond_bound;
         if (has_cond) {
@@ -1326,9 +1336,14 @@ def _gen_fastchi2_lev(prec: str, exact_deg: int, mode: str) -> dict:
     else:  # d
         norder_splat = "double(norder)"
         emit_out = """
-    int slot_p = nufft1_compact_idx_to_slot(slot_i, mode43);
-    int nat_k = nufft1_slot_to_natural_idx(slot_p, pc.log_nfft, pc.nfft, pc.output_shift);
-    int gf = (pc.b_start + b) * pc.nout + nat_k;
+    int gf;
+    if (SPEC_FLAT != 0u) {
+        gf = local_i;
+    } else {
+        int slot_p = nufft1_compact_idx_to_slot(slot_i, mode43);
+        int nat_k = nufft1_slot_to_natural_idx(slot_p, pc.log_nfft, pc.nfft, pc.output_shift);
+        gf = (pc.b_start + b) * pc.nout + nat_k;
+    }
     if (gf < pc.Nf) {
         double cb_clean = (!(cond_den > 0.0lf) || !d_is_finite(cond_bound) || cond_bound < 1.0lf) ? d_inf() : cond_bound;
         if (has_cond) {
@@ -1361,10 +1376,17 @@ def _gen_fastchi2_lev(prec: str, exact_deg: int, mode: str) -> dict:
             ]
             for q in range(1, 2 * exact_deg + 1):
                 wrow = (2 * (q - 1)) if q <= exact_deg else (exact_deg + q - 1)
-                preload_lines.append(f"    load_trig_slot({wrow}u * chunk_bins, bin_idx, R_r[{q - 1}], R_i[{q - 1}]); R_i[{q - 1}] = s_neg(R_i[{q - 1}]);")
+                preload_lines.append(
+                    f"    if (SPEC_FLAT != 0u) {{ load_trig_slot(0u, uint({q}) * bin_idx, R_r[{q - 1}], R_i[{q - 1}]); }} "
+                    f"else {{ load_trig_slot({wrow}u * chunk_bins, bin_idx, R_r[{q - 1}], R_i[{q - 1}]); }} "
+                    f"R_i[{q - 1}] = s_neg(R_i[{q - 1}]);"
+                )
             for q in range(1, exact_deg + 1):
                 yrow = 2 * (q - 1) + 1
-                preload_lines.append(f"    load_trig_slot({yrow}u * chunk_bins, bin_idx, Y_r[{q - 1}], Y_i[{q - 1}]);")
+                preload_lines.append(
+                    f"    if (SPEC_FLAT != 0u) {{ load_trig_slot(uint(pc.nout), uint({q}) * bin_idx, Y_r[{q - 1}], Y_i[{q - 1}]); }} "
+                    f"else {{ load_trig_slot({yrow}u * chunk_bins, bin_idx, Y_r[{q - 1}], Y_i[{q - 1}]); }}"
+                )
             pre_y0_block = "\n".join(preload_lines)
             y0_load = f"    y0r = Y_r[{exact_deg - 1}]; y0i = Y_i[{exact_deg - 1}];"
             pred_decl = ""
@@ -1581,6 +1603,7 @@ layout(constant_id = 2) const uint SPEC_NORM     = 0u;
 layout(constant_id = 3) const uint SPEC_HAS_COND = 0u;
 layout(constant_id = 4) const uint SPEC_USE_RAW  = 0u;
 layout(constant_id = 5) const uint SPEC_MODE43   = 1u;
+layout(constant_id = 8) const uint SPEC_FLAT     = 0u;
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 {extra_decls}
 layout(std430, binding = 0) readonly  buffer TrigBuf {{ {p["buf_t"]} d_trig[]; }};
@@ -1601,6 +1624,9 @@ uint trig_yw_row(int q) {{ return uint(2 * (q - 1) + 1); }}
 void get_R(int k, int degree, uint chunk_bins, uint bin_idx, S_REAL ws_k, out S_REAL rr, out S_REAL ri) {{
     if (k == 0) {{
         rr = ws_k; ri = S_ZERO;
+    }} else if (SPEC_FLAT != 0u) {{
+        load_trig_slot(0u, uint(k) * bin_idx, rr, ri);
+        ri = s_neg(ri);
     }} else {{
         load_trig_slot(trig_w_row(k, degree) * chunk_bins, bin_idx, rr, ri);
         ri = s_neg(ri);
@@ -1611,6 +1637,10 @@ void get_Y(int k, int degree, uint chunk_bins, uint bin_idx, S_REAL yws_k, out S
     int h = k - degree;
     if (h == 0) {{
         yr = yws_k; yi = S_ZERO;
+    }} else if (SPEC_FLAT != 0u) {{
+        uint absh = uint((h > 0) ? h : -h);
+        load_trig_slot(uint(pc.nout), absh * bin_idx, yr, yi);
+        if (h > 0) yi = s_neg(yi);
     }} else if (h > 0) {{
         load_trig_slot(trig_yw_row(h) * chunk_bins, bin_idx, yr, yi);
         yi = s_neg(yi);
@@ -1641,8 +1671,8 @@ void main() {{
     bool has_cond  = (SPEC_HAS_COND != 0u);
     bool use_raw   = (SPEC_USE_RAW != 0u);
 
-    int slot_i = {slot_expr};
-    uint bin_idx = uint(b) * uint(pc.nout) + uint(slot_i);
+    int slot_i = (SPEC_FLAT != 0u) ? local_i : ({slot_expr});
+    uint bin_idx = (SPEC_FLAT != 0u) ? uint(pc.output_shift + local_i) : (uint(b) * uint(pc.nout) + uint(slot_i));
     uint chunk_bins = uint(pc.b_count) * uint(pc.nout);
 
     S_REAL ws_k = s_splat(pc.ws_fft);

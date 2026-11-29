@@ -48,6 +48,9 @@ def glsl_header(
     subgroups: bool = False,
     subgroup_shuffle: bool = False,
     subgroup_arith: bool = False,
+    subgroup_ballot: bool = False,
+    atomic_f32: bool = False,
+    atomic_f64: bool = False,
     fp16_storage: bool = False,
 ) -> str:
     """Emit #version 450 and required GLSL extensions."""
@@ -58,12 +61,16 @@ def glsl_header(
         lines.append("#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable")
         if fp16_storage:
             lines.append("#extension GL_EXT_shader_16bit_storage : enable")
-    if subgroups or subgroup_shuffle or subgroup_arith:
+    if subgroups or subgroup_shuffle or subgroup_arith or subgroup_ballot:
         lines.append("#extension GL_KHR_shader_subgroup_basic : enable")
     if subgroup_shuffle:
         lines.append("#extension GL_KHR_shader_subgroup_shuffle : enable")
     if subgroup_arith:
         lines.append("#extension GL_KHR_shader_subgroup_arithmetic : enable")
+    if subgroup_ballot:
+        lines.append("#extension GL_KHR_shader_subgroup_ballot : enable")
+    if atomic_f32 or atomic_f64:
+        lines.append("#extension GL_EXT_shader_atomic_float : enable")
     return "\n".join(lines) + "\n"
 
 

@@ -301,6 +301,15 @@ static void enumerate_devices_once(void) {
             p2_tail = &amd_core.pNext;
         }
 #endif
+#ifdef VK_NV_SHADER_SM_BUILTINS_EXTENSION_NAME
+        VkPhysicalDeviceShaderSMBuiltinsPropertiesNV nv_sm = {0};
+        nv_sm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SM_BUILTINS_PROPERTIES_NV;
+        bool has_nv_sm = has_device_ext(pdev, VK_NV_SHADER_SM_BUILTINS_EXTENSION_NAME);
+        if (has_nv_sm) {
+            *p2_tail = &nv_sm;
+            p2_tail = &nv_sm.pNext;
+        }
+#endif
         vkGetPhysicalDeviceProperties2(pdev, &p2);
 
         uint64_t mem_bytes = query_device_local_heap_bytes(pdev);
@@ -323,6 +332,19 @@ static void enumerate_devices_once(void) {
             est_cus = (size_t)amd_core.shaderEngineCount * (size_t)amd_core.shaderArraysPerEngineCount * (size_t)amd_core.computeUnitsPerShaderArray;
         }
 #endif
+#ifdef VK_NV_SHADER_SM_BUILTINS_EXTENSION_NAME
+        if (has_nv_sm && nv_sm.shaderSMCount > 0) {
+            est_cus = (size_t)nv_sm.shaderSMCount;
+        }
+#endif
+        if (props.vendorID == 0x10de && props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && est_cus <= best_q) {
+            if (mem_bytes >= ((uint64_t)20u << 30))
+                est_cus = 128u;
+            else if (mem_bytes >= ((uint64_t)11u << 30))
+                est_cus = 64u;
+            else if (est_cus < 24u)
+                est_cus = 24u;
+        }
         d->max_compute_units = est_cus;
         d->global_mem_size = (size_t)mem_bytes;
         d->is_gpu = (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU || props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ||
@@ -449,15 +471,37 @@ void vk_device_fft_config_query(const VkDeviceDescriptor* desc, VkDeviceFftConfi
     cfg->has_subgroup_basic = (sg_props.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) && (sg_props.supportedOperations & VK_SUBGROUP_FEATURE_BASIC_BIT);
     cfg->has_subgroup_shuffle = cfg->has_subgroup_basic && (sg_props.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT);
     cfg->has_subgroup_arithmetic = cfg->has_subgroup_basic && (sg_props.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT);
+    cfg->has_subgroup_ballot = cfg->has_subgroup_basic && (sg_props.supportedOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT);
+    cfg->has_nv_sm_builtins = has_device_ext(pdev, "VK_NV_shader_sm_builtins");
+    cfg->disable_full_subgroups = env_flag_set("TLS_VK_DISABLE_FULL_SUBGROUPS");
 
     VkPhysicalDeviceFeatures2 f2 = {0};
     f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    void** ftail = &f2.pNext;
     VkPhysicalDeviceSubgroupSizeControlFeatures sg_ctrl_feat = {0};
     sg_ctrl_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES;
-    if (has_sg_ctrl_ext) f2.pNext = &sg_ctrl_feat;
+    if (has_sg_ctrl_ext) {
+        *ftail = &sg_ctrl_feat;
+        ftail = &sg_ctrl_feat.pNext;
+    }
+#ifdef VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME
+    VkPhysicalDeviceShaderAtomicFloatFeaturesEXT af_feat = {0};
+    af_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT;
+    bool has_af_ext = has_device_ext(pdev, VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME);
+    if (has_af_ext) {
+        *ftail = &af_feat;
+        ftail = &af_feat.pNext;
+    }
+#endif
     vkGetPhysicalDeviceFeatures2(pdev, &f2);
     cfg->has_subgroup_size_control =
         has_sg_ctrl_ext && (sg_ctrl_feat.subgroupSizeControl == VK_TRUE) && (sg_ctrl_props.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT);
+#ifdef VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME
+    if (has_af_ext && !env_flag_set("TLS_VK_DISABLE_ATOMIC_FLOAT")) {
+        cfg->has_atomic_f32 = (af_feat.shaderBufferFloat32AtomicAdd == VK_TRUE);
+        cfg->has_atomic_f64 = (af_feat.shaderBufferFloat64AtomicAdd == VK_TRUE) && cfg->has_fp64;
+    }
+#endif
 
     cfg->num_sub_group_sizes = 0;
     if (cfg->has_subgroup_size_control && sg_ctrl_props.minSubgroupSize > 0 && sg_ctrl_props.maxSubgroupSize >= sg_ctrl_props.minSubgroupSize) {
@@ -598,6 +642,9 @@ size_t vk_device_recommended_stream_count(const VkDeviceFftConfig* cfg) {
     long ncpu = vk_os_cpu_count();
     size_t host_threads = (ncpu > 2) ? (size_t)ncpu : 2u;
     size_t hw_cap = cfg->is_discrete_gpu ? ((host_threads >= 12u) ? 16u : 8u) : 4u;
+    if (cfg->is_discrete_gpu && cfg->global_mem_size > 0 && cfg->global_mem_size <= ((size_t)10u << 30) && hw_cap > 8u) {
+        hw_cap = 8u;
+    }
     size_t streams = (cfg->compute_queue_count > 2u) ? cfg->compute_queue_count : 2u;
     if (cfg->is_discrete_gpu && host_threads >= 12u && streams < hw_cap) {
         streams = host_threads;
@@ -607,7 +654,7 @@ size_t vk_device_recommended_stream_count(const VkDeviceFftConfig* cfg) {
     if (cfg->global_mem_size > 0) {
         size_t usable_mem = (cfg->global_mem_size / 4u) * 3u;
         size_t min_slice = vk_device_effective_l2_bytes(cfg) * 4u;
-        size_t floor_slice = (streams > 8u) ? ((size_t)256 << 20) : ((size_t)64 << 20);
+        size_t floor_slice = (streams > 8u) ? ((size_t)512 << 20) : ((size_t)256 << 20);
         if (min_slice < floor_slice) min_slice = floor_slice;
         size_t mem_cap = usable_mem / (min_slice > 0 ? min_slice : 1u);
         if (mem_cap < 1u) mem_cap = 1u;

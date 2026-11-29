@@ -208,7 +208,7 @@ bool vk_record_fastchi2_solve(VkDeviceContext* ctx, VkCmdBatch* batch, VkPrecKin
     VkShaderId sid = pick_fc2_shader(dev_cfg, prec, p->degree, &uses_smem, &needs_scratch, &smem_wg);
     if (sid == VK_SHADER_COUNT) return false;
 
-    int ipb = (prec == VK_PREC_HALF) ? (p->nout >> 1) : p->nout;
+    int ipb = p->use_flat ? p->Nf : ((prec == VK_PREC_HALF) ? (p->nout >> 1) : p->nout);
     uint32_t wg = (uint32_t)(p->wg_size > 0 ? p->wg_size : 64u);
     if (uses_smem && smem_wg > 0u) {
         wg = smem_wg;
@@ -223,10 +223,11 @@ bool vk_record_fastchi2_solve(VkDeviceContext* ctx, VkCmdBatch* batch, VkPrecKin
     uint32_t gy = use_2d ? (uint32_t)p->b_count : 1u;
 
     uint32_t mode43 = (p->mode == VK_PSWF43) ? 1u : 0u;
-    uint32_t flags = mode43 | (((uint32_t)p->norm & 7u) << 1) | (has_cond ? (1u << 4) : 0u) | (use_raw_deconv ? (1u << 5) : 0u);
+    uint32_t flags =
+        mode43 | (((uint32_t)p->norm & 7u) << 1) | (has_cond ? (1u << 4) : 0u) | (use_raw_deconv ? (1u << 5) : 0u) | (p->use_flat ? (1u << 6) : 0u);
 
     uint32_t req_sg = 0u;
-    VkSpecConstEntry specs[10];
+    VkSpecConstEntry specs[11];
     size_t nspec = 0;
     specs[nspec++] = (VkSpecConstEntry){0u, wg};
     specs[nspec++] = (VkSpecConstEntry){1u, use_2d ? 0u : 1u};
@@ -234,6 +235,7 @@ bool vk_record_fastchi2_solve(VkDeviceContext* ctx, VkCmdBatch* batch, VkPrecKin
     specs[nspec++] = (VkSpecConstEntry){3u, has_cond ? 1u : 0u};
     specs[nspec++] = (VkSpecConstEntry){4u, use_raw_deconv ? 1u : 0u};
     specs[nspec++] = (VkSpecConstEntry){5u, mode43};
+    if (p->degree >= 2) specs[nspec++] = (VkSpecConstEntry){8u, p->use_flat ? 1u : 0u};
     if (uses_smem) {
         uint32_t smem_elems = wg * (uint32_t)(2 * p->degree - 1);
         specs[nspec++] = (VkSpecConstEntry){6u, smem_elems};

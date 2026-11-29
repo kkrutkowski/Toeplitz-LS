@@ -40,7 +40,25 @@ typedef struct VkBucketWinPush {
 
 typedef struct VkBucketScanPush {
     int32_t num_wins;
+    int32_t chunk_cap;
+    int32_t target_tasks;
+    int32_t max_tasks;
+    int32_t max_part_slots;
 } VkBucketScanPush;
+
+typedef struct VkReducePartPush {
+    int32_t nfft;
+    int32_t win_elems;
+    uint32_t bs_stride;
+} VkReducePartPush;
+
+typedef struct VkSpreadPointAtomicPush {
+    int32_t M;
+    int32_t nfft;
+    uint32_t total_M_stride;
+    uint32_t chunk_bs;
+    uint32_t y_offset_elems;
+} VkSpreadPointAtomicPush;
 
 typedef struct VkPrecompWPtsPush {
     int32_t M;
@@ -252,6 +270,39 @@ static VkShaderId shader_reduce_grid(VkPrecKind prec) {
     return VK_SHADER_COUNT;
 }
 
+static VkShaderId shader_reduce_part(VkPrecKind prec) {
+    switch (prec) {
+        case VK_PREC_HALF:
+            return VK_SHADER_nufft_reduce_part_h;
+        case VK_PREC_FLOAT:
+            return VK_SHADER_nufft_reduce_part_f;
+        case VK_PREC_DF:
+            return VK_SHADER_nufft_reduce_part_df;
+        case VK_PREC_DOUBLE:
+            return VK_SHADER_nufft_reduce_part_d;
+    }
+    return VK_SHADER_COUNT;
+}
+
+static VkShaderId shader_spread_point_atomic(VkPrecKind prec) {
+    switch (prec) {
+        case VK_PREC_FLOAT:
+            return VK_SHADER_nufft_spread_point_atomic_f;
+        case VK_PREC_DOUBLE:
+            return VK_SHADER_nufft_spread_point_atomic_d;
+        default:
+            return VK_SHADER_COUNT;
+    }
+}
+
+static VkShaderId shader_bucket_count(const VkDeviceFftConfig* dev_cfg) {
+    return (dev_cfg->has_subgroup_ballot && dev_cfg->has_subgroup_arithmetic) ? VK_SHADER_nufft_bucket_count_sg : VK_SHADER_nufft_bucket_count;
+}
+
+static VkShaderId shader_bucket_scatter(const VkDeviceFftConfig* dev_cfg) {
+    return (dev_cfg->has_subgroup_ballot && dev_cfg->has_subgroup_arithmetic) ? VK_SHADER_nufft_bucket_scatter_sg : VK_SHADER_nufft_bucket_scatter;
+}
+
 static VkShaderId shader_pack_bucket_geom(VkPrecKind prec) {
     switch (prec) {
         case VK_PREC_HALF:
@@ -402,7 +453,8 @@ static bool record_precompute_points_weights(VkNufft1Plan* plan, VkCmdBatch* bat
 }
 
 static bool record_build_window_buckets(VkNufft1Plan* plan, VkCmdBatch* batch, int M, int win_elems, int num_wins, VkBufferSlice d_cnt, VkBufferSlice d_off,
-                                        VkBufferSlice d_bm, bool counts_pre_zeroed) {
+                                        VkBufferSlice d_bm, VkBufferSlice d_tasks, VkBufferSlice d_red, VkBufferSlice d_ind, int max_tasks, int max_part_slots,
+                                        bool emit_tasks, bool counts_pre_zeroed) {
     if (num_wins <= 1 || M <= 0) return true;
     const VkDeviceFftConfig* dev_cfg = vk_ctx_config(plan->ctx);
     const uint32_t wg = (uint32_t)(plan->precompute_wg > 0 ? plan->precompute_wg : 64u);
@@ -417,7 +469,7 @@ static bool record_build_window_buckets(VkNufft1Plan* plan, VkCmdBatch* batch, i
         vk_batch_barrier_t2c(batch);
     }
 
-    /* Pass 1: count (use per-WG SMEM histogram when num_wins <= 256 and M >= 2048 to cut global atomic contention) */
+    /* Pass 1: count (SMEM histogram when num_wins <= 256, otherwise subgroup-ballot coalesced atomics) */
     {
         const bool use_smem_hist =
             dev_cfg->has_native_local_mem && num_wins <= 256 && M >= 2048 && ((size_t)num_wins * sizeof(int32_t) <= dev_cfg->local_mem_size / 8u);
@@ -426,45 +478,55 @@ static bool record_build_window_buckets(VkNufft1Plan* plan, VkCmdBatch* batch, i
             {1u, use_smem_hist ? 1u : 0u},
             {2u, use_smem_hist ? (uint32_t)num_wins : 1u},
         };
-        const VkCompiledPipeline* p = vk_ctx_get_pipeline(plan->ctx, VK_SHADER_nufft_bucket_count, 2u, sizeof(pc), cspecs, 3u, 0u);
+        const VkCompiledPipeline* p = vk_ctx_get_pipeline(plan->ctx, shader_bucket_count(dev_cfg), 2u, sizeof(pc), cspecs, 3u, 0u);
         if (!p) return false;
         VkBufferSlice b[2] = {vk_buf_slice(&plan->d_first, 0, VK_WHOLE_SIZE), d_cnt};
         if (!vk_batch_dispatch(batch, p, b, 2u, &pc, sizeof(pc), gx, 1u, 1u)) return false;
     }
     vk_batch_barrier_c2c(batch);
 
-    /* Pass 2: exclusive scan */
+    /* Pass 2: exclusive scan + optional active-task/chunk table emission */
     {
-        VkBucketScanPush spc = {num_wins};
-        const VkCompiledPipeline* p = vk_ctx_get_pipeline(plan->ctx, VK_SHADER_nufft_bucket_scan, 2u, sizeof(spc), nullptr, 0u, 0u);
+        int target_tasks = (int)(dev_cfg->max_compute_units * 4u);
+        if (target_tasks < 128) target_tasks = 128;
+        VkBucketScanPush spc = {num_wins, 256, target_tasks, emit_tasks ? max_tasks : 0, emit_tasks ? max_part_slots : 0};
+        VkSpecConstEntry spec_emit = {0u, emit_tasks ? 1u : 0u};
+        const VkCompiledPipeline* p = vk_ctx_get_pipeline(plan->ctx, VK_SHADER_nufft_bucket_scan, 5u, sizeof(spc), &spec_emit, 1u, 0u);
         if (!p) return false;
-        VkBufferSlice b[2] = {d_cnt, d_off};
-        if (!vk_batch_dispatch(batch, p, b, 2u, &spc, sizeof(spc), 1u, 1u, 1u)) return false;
+        VkBufferSlice dummy = vk_ctx_dummy_buffer(plan->ctx);
+        VkBufferSlice b[5] = {d_cnt, d_off, emit_tasks ? d_tasks : dummy, emit_tasks ? d_red : dummy, emit_tasks ? d_ind : dummy};
+        if (!vk_batch_dispatch(batch, p, b, 5u, &spc, sizeof(spc), 1u, 1u, 1u)) return false;
     }
     vk_batch_barrier_c2c(batch);
+    if (emit_tasks) vk_batch_barrier_c2i(batch);
 
     /* Pass 3: scatter */
     {
-        const VkCompiledPipeline* p = vk_ctx_get_pipeline(plan->ctx, VK_SHADER_nufft_bucket_scatter, 3u, sizeof(pc), &spec_wg, 1u, 0u);
+        const VkCompiledPipeline* p = vk_ctx_get_pipeline(plan->ctx, shader_bucket_scatter(dev_cfg), 3u, sizeof(pc), &spec_wg, 1u, 0u);
         if (!p) return false;
         VkBufferSlice b[3] = {vk_buf_slice(&plan->d_first, 0, VK_WHOLE_SIZE), d_cnt, d_bm};
         if (!vk_batch_dispatch(batch, p, b, 3u, &pc, sizeof(pc), gx, 1u, 1u)) return false;
     }
     vk_batch_barrier_c2c(batch);
 
-    /* Pass 4: per-window bitonic sort (cnt <= 512) */
+    /* Pass 4: per-task or per-window bitonic sort (cnt <= 512) */
     {
         uint32_t sort_wg = wg;
         if (sort_wg < 64u) sort_wg = 64u;
         if (sort_wg > 256u) sort_wg = 256u;
-        if (sort_wg > (uint32_t)vk_ctx_config(plan->ctx)->max_work_group_size) {
-            sort_wg = (uint32_t)pow2_floor_i((int)vk_ctx_config(plan->ctx)->max_work_group_size);
+        if (sort_wg > (uint32_t)dev_cfg->max_work_group_size) {
+            sort_wg = (uint32_t)pow2_floor_i((int)dev_cfg->max_work_group_size);
         }
-        VkSpecConstEntry spec_sort = {0u, sort_wg};
-        const VkCompiledPipeline* p = vk_ctx_get_pipeline(plan->ctx, VK_SHADER_nufft_bucket_sort, 2u, 0u, &spec_sort, 1u, 0u);
+        VkSpecConstEntry spec_sort[2] = {{0u, sort_wg}, {1u, emit_tasks ? 1u : 0u}};
+        const VkCompiledPipeline* p = vk_ctx_get_pipeline(plan->ctx, VK_SHADER_nufft_bucket_sort, 3u, 0u, spec_sort, 2u, 0u);
         if (!p) return false;
-        VkBufferSlice b[2] = {d_off, d_bm};
-        if (!vk_batch_dispatch(batch, p, b, 2u, nullptr, 0u, (uint32_t)num_wins, 1u, 1u)) return false;
+        VkBufferSlice dummy = vk_ctx_dummy_buffer(plan->ctx);
+        VkBufferSlice b[3] = {d_off, d_bm, emit_tasks ? d_tasks : dummy};
+        if (emit_tasks) {
+            if (!vk_batch_dispatch_indirect(batch, p, b, 3u, nullptr, 0u, d_ind, 0u)) return false;
+        } else {
+            if (!vk_batch_dispatch(batch, p, b, 3u, nullptr, 0u, (uint32_t)num_wins, 1u, 1u)) return false;
+        }
     }
     return true;
 }
@@ -493,9 +555,30 @@ static bool record_pack_bucket_geom(VkNufft1Plan* plan, VkCmdBatch* batch, int n
 
 static bool record_spread_cfg(VkNufft1Plan* plan, VkCmdBatch* batch, const VkSpreadConfig* sc, VkBufferSlice d_weights, VkBufferSlice d_first,
                               VkBufferSlice d_shift, VkBufferSlice d_off, VkBufferSlice d_bm, VkBufferSlice d_y, uint32_t y_offset_elems,
-                              VkBufferSlice d_fft_buf, int M, size_t cur_bs, bool allow_km) {
+                              VkBufferSlice d_fft_buf, VkBufferSlice d_tasks, VkBufferSlice d_red, VkBufferSlice d_ind, VkBufferSlice d_part_tiles,
+                              bool use_task_list, int M, size_t cur_bs, bool allow_km) {
     const VkDeviceFftConfig* dev_cfg = vk_ctx_config(plan->ctx);
     const size_t bs_packed = (cur_bs + plan->lanes - 1u) / plan->lanes;
+
+    if (sc->use_point_atomic) {
+        VkDeviceSize fft_fill_bytes = (VkDeviceSize)cur_bs * (VkDeviceSize)plan->nfft * (VkDeviceSize)plan->complex_bytes;
+        vk_batch_barrier_c2t(batch);
+        vk_batch_fill(batch, d_fft_buf, fft_fill_bytes, 0u);
+        vk_batch_barrier_t2c(batch);
+        const uint32_t wg = (uint32_t)sc->wg_size;
+        const uint32_t tj = (uint32_t)(sc->t_j > 0 ? sc->t_j : 1);
+        const uint32_t total_threads = (uint32_t)M * tj;
+        const uint32_t gx = (total_threads + wg - 1u) / wg;
+        const uint32_t mp = (tj > 1u && tj < (uint32_t)plan->w) ? 1u : 0u;
+        VkSpecConstEntry specs[5] = {
+            {0u, wg}, {1u, (uint32_t)plan->w}, {2u, tj}, {3u, (uint32_t)log2_pow2_i((int)tj)}, {4u, mp},
+        };
+        VkSpreadPointAtomicPush pc = {M, plan->nfft, (uint32_t)M, (uint32_t)cur_bs, y_offset_elems};
+        const VkCompiledPipeline* p = vk_ctx_get_pipeline(plan->ctx, shader_spread_point_atomic(plan->prec), 5u, sizeof(pc), specs, 5u, 0u);
+        if (!p) return false;
+        VkBufferSlice b[5] = {d_weights, d_first, d_shift, d_y, d_fft_buf};
+        return vk_batch_dispatch(batch, p, b, 5u, &pc, sizeof(pc), gx, 1u, 1u);
+    }
 
     if (sc->use_cpu_direct) {
         const uint32_t wg = 1u;
@@ -516,6 +599,7 @@ static bool record_spread_cfg(VkNufft1Plan* plan, VkCmdBatch* batch, const VkSpr
     const uint32_t total_wgs = num_b_groups * (uint32_t)sc->num_wins;
     const uint32_t sy_stride = (uint32_t)(sc->b_per_wg + 1);
     const uint32_t multipass = (sc->t_j < plan->w) ? 1u : 0u;
+    const bool task_ind = use_task_list && sc->use_smem && sc->num_wins > 1 && vk_slice_valid(d_tasks) && vk_slice_valid(d_ind);
 
     /* 1. Intra-WG M-splitting when bs_packed < b_per_wg (M >> N small-B regime):
      *    repurposes idle lane_b slots to parallelize the inner tile loop with zero extra VRAM. */
@@ -536,11 +620,11 @@ static bool record_spread_cfg(VkNufft1Plan* plan, VkCmdBatch* batch, const VkSpr
         }
     }
 
-    /* 2. Inter-WG K_m-way M-splitting when total_wgs starves SMs in M >> N (small Nf) */
+    /* 2. Legacy Inter-WG K_m-way M-splitting for single-window mode */
     uint32_t k_m_splits = 1u;
     VkBufferSlice spread_dst = d_fft_buf;
     uint32_t grid_elems = (uint32_t)(cur_bs * (size_t)plan->nfft);
-    if (allow_km && sc->use_smem && dev_cfg->is_gpu && total_wgs < 2u * (uint32_t)dev_cfg->max_compute_units &&
+    if (!task_ind && allow_km && sc->use_smem && dev_cfg->is_gpu && total_wgs < 2u * (uint32_t)dev_cfg->max_compute_units &&
         (size_t)M / (size_t)(sc->num_wins > 0 ? sc->num_wins : 1) >= 512u) {
         size_t target_wgs = 2u * dev_cfg->max_compute_units;
         int raw_km = (int)((target_wgs + total_wgs - 1u) / (total_wgs > 0 ? total_wgs : 1u));
@@ -563,15 +647,33 @@ static bool record_spread_cfg(VkNufft1Plan* plan, VkCmdBatch* batch, const VkSpr
         }
     }
 
+    if (task_ind) {
+        vk_batch_barrier_c2t(batch);
+        vk_batch_fill(batch, d_fft_buf, (VkDeviceSize)grid_elems * (VkDeviceSize)plan->complex_bytes, 0u);
+        VkBufferSlice ind_sp_gy = {d_ind.buffer, d_ind.offset + 20u, 4u};
+        VkBufferSlice ind_rd_gy = {d_ind.buffer, d_ind.offset + 36u, 4u};
+        vk_batch_fill(batch, ind_sp_gy, 4u, num_b_groups);
+        vk_batch_fill(batch, ind_rd_gy, 4u, (uint32_t)cur_bs);
+        vk_batch_barrier_t2c(batch);
+        vk_batch_barrier_t2i(batch);
+    }
+
     VkSpreadPush pc = {
         M,           plan->nfft,       sc->win_elems,  sc->num_wins, log2_pow2_i(sc->num_wins),
         (uint32_t)M, (uint32_t)cur_bs, y_offset_elems, k_m_splits,   (k_m_splits > 1u) ? grid_elems : 0u,
     };
 
     VkBufferSlice dummy = vk_ctx_dummy_buffer(plan->ctx);
-    VkBufferSlice b[7] = {
-        d_weights, d_first,    d_shift, (sc->num_wins > 1 && vk_slice_valid(d_off)) ? d_off : dummy, (sc->num_wins > 1 && vk_slice_valid(d_bm)) ? d_bm : dummy,
-        d_y,       spread_dst,
+    VkBufferSlice b[9] = {
+        d_weights,
+        d_first,
+        d_shift,
+        (sc->num_wins > 1 && vk_slice_valid(d_off)) ? d_off : dummy,
+        (sc->num_wins > 1 && vk_slice_valid(d_bm)) ? d_bm : dummy,
+        d_y,
+        spread_dst,
+        task_ind ? d_tasks : dummy,
+        (task_ind && vk_slice_valid(d_part_tiles)) ? d_part_tiles : dummy,
     };
 
     bool ok = false;
@@ -579,7 +681,7 @@ static bool record_spread_cfg(VkNufft1Plan* plan, VkCmdBatch* batch, const VkSpr
         const int q_val = sc->win_elems / sc->t_j;
         VkShaderId sid = shader_spread_reg(plan->prec, q_val);
         if (sid == VK_SHADER_COUNT) return false;
-        VkSpecConstEntry specs[13] = {
+        VkSpecConstEntry specs[14] = {
             {0u, (uint32_t)sc->wg_size},
             {1u, (uint32_t)plan->w},
             {2u, (uint32_t)sc->t_j},
@@ -592,14 +694,16 @@ static bool record_spread_cfg(VkNufft1Plan* plan, VkCmdBatch* batch, const VkSpr
             {11u, multipass},
             {12u, split_m},
             {13u, (split_m > 1u) ? (uint32_t)sc->wg_size : 1u},
+            {14u, task_ind ? 1u : 0u},
             {15u, plan->fft_plan.df_use_veltkamp ? 1u : 0u},
         };
-        size_t nspec = (plan->prec == VK_PREC_DF) ? 13u : 12u;
-        const VkCompiledPipeline* p = vk_ctx_get_pipeline(plan->ctx, sid, 7u, sizeof(pc), specs, nspec, 0u);
+        size_t nspec = (plan->prec == VK_PREC_DF) ? 14u : 13u;
+        const VkCompiledPipeline* p = vk_ctx_get_pipeline(plan->ctx, sid, 9u, sizeof(pc), specs, nspec, 0u);
         if (!p) return false;
-        ok = vk_batch_dispatch(batch, p, b, 7u, &pc, sizeof(pc), total_wgs, k_m_splits, 1u);
+        ok = task_ind ? vk_batch_dispatch_indirect(batch, p, b, 9u, &pc, sizeof(pc), d_ind, 16u)
+                      : vk_batch_dispatch(batch, p, b, 9u, &pc, sizeof(pc), total_wgs, k_m_splits, 1u);
     } else {
-        VkSpecConstEntry specs[14] = {
+        VkSpecConstEntry specs[15] = {
             {0u, (uint32_t)sc->wg_size},
             {1u, (uint32_t)plan->w},
             {2u, (uint32_t)sc->t_j},
@@ -613,14 +717,32 @@ static bool record_spread_cfg(VkNufft1Plan* plan, VkCmdBatch* batch, const VkSpr
             {10u, (uint32_t)sc->tile_m * (uint32_t)plan->w},
             {11u, multipass},
             {12u, split_m},
+            {14u, task_ind ? 1u : 0u},
             {15u, plan->fft_plan.df_use_veltkamp ? 1u : 0u},
         };
-        size_t nspec = (plan->prec == VK_PREC_DF) ? 14u : 13u;
-        const VkCompiledPipeline* p = vk_ctx_get_pipeline(plan->ctx, shader_spread_smem(plan->prec), 7u, sizeof(pc), specs, nspec, 0u);
+        size_t nspec = (plan->prec == VK_PREC_DF) ? 15u : 14u;
+        const VkCompiledPipeline* p = vk_ctx_get_pipeline(plan->ctx, shader_spread_smem(plan->prec), 9u, sizeof(pc), specs, nspec, 0u);
         if (!p) return false;
-        ok = vk_batch_dispatch(batch, p, b, 7u, &pc, sizeof(pc), total_wgs, k_m_splits, 1u);
+        ok = task_ind ? vk_batch_dispatch_indirect(batch, p, b, 9u, &pc, sizeof(pc), d_ind, 16u)
+                      : vk_batch_dispatch(batch, p, b, 9u, &pc, sizeof(pc), total_wgs, k_m_splits, 1u);
     }
     if (!ok) return false;
+
+    if (task_ind) {
+        vk_batch_barrier_c2c(batch);
+        uint32_t rwg = (uint32_t)(sc->win_elems >= 128 ? 128 : 64);
+        if (rwg > (uint32_t)dev_cfg->max_work_group_size) rwg = (uint32_t)pow2_floor_i((int)dev_cfg->max_work_group_size);
+        VkSpecConstEntry rspecs[2] = {
+            {0u, rwg},
+            {15u, plan->fft_plan.df_use_veltkamp ? 1u : 0u},
+        };
+        size_t rnspec = (plan->prec == VK_PREC_DF) ? 2u : 1u;
+        VkReducePartPush rpc = {plan->nfft, sc->win_elems, (uint32_t)cur_bs};
+        const VkCompiledPipeline* rp = vk_ctx_get_pipeline(plan->ctx, shader_reduce_part(plan->prec), 3u, sizeof(rpc), rspecs, rnspec, 0u);
+        if (!rp) return false;
+        VkBufferSlice rb[3] = {d_red, d_part_tiles, d_fft_buf};
+        return vk_batch_dispatch_indirect(batch, rp, rb, 3u, &rpc, sizeof(rpc), d_ind, 32u);
+    }
 
     if (k_m_splits > 1u) {
         vk_batch_barrier_c2c(batch);
@@ -817,20 +939,24 @@ static size_t build_spread_candidates(const VkDeviceFftConfig* dev_cfg, VkPrecKi
                         if (strcmp(out[k].variant_id, id) == 0) dup = true;
                     if (dup || n >= cap) continue;
 
-                    VkSpreadConfig sc = {true, true, false, wg_size, t_j, b_per_wg, win_elems, nfft / win_elems, win_elems + grid_pad, tile_m};
+                    VkSpreadConfig sc = {true, true, false, false, wg_size, t_j, b_per_wg, win_elems, nfft / win_elems, win_elems + grid_pad, tile_m};
                     int res_wgs = (int)(dev_cfg->local_mem_size / (smem_b > 0 ? smem_b : 1u));
                     if (res_wgs > 4) res_wgs = 4;
                     int act_w = res_wgs * (wg_size / (int)sg_unit > 0 ? wg_size / (int)sg_unit : 1);
                     int score = (act_w < 16 ? act_w : 16) * 20 + (b_per_wg < 32 ? b_per_wg : 32) * 10;
-                    score += (q_val <= 8) ? 40 : ((q_val == 16) ? 15 : -20);
+                    if (prec == VK_PREC_DOUBLE || prec == VK_PREC_DF) {
+                        score += (q_val <= 4) ? 20 : ((q_val == 8) ? 5 : -20);
+                    } else {
+                        score += (q_val <= 8) ? 40 : ((q_val == 16) ? 15 : -20);
+                    }
                     if (t_j < w) score += 25;
                     if (sc.num_wins == 1)
                         score += 30;
                     else if (sc.num_wins <= 4)
                         score += 18;
                     else
-                        score -= log2_pow2_i(sc.num_wins) * 8;
-                    if (win_elems < 128) score -= 25;
+                        score -= log2_pow2_i(sc.num_wins) * 6;
+                    if (win_elems < 128) score -= (win_elems == 64 ? 5 : 25);
 
                     VkSpreadCandidate cand = {0};
                     snprintf(cand.variant_id, sizeof(cand.variant_id), "%s", id);
@@ -884,19 +1010,22 @@ static size_t build_spread_candidates(const VkDeviceFftConfig* dev_cfg, VkPrecKi
                         if (strcmp(out[k].variant_id, id) == 0) dup = true;
                     if (dup || n >= cap) continue;
 
-                    VkSpreadConfig sc = {true, false, false, wg_size, t_j, b_per_wg, win_elems, nfft / win_elems, win_elems + grid_pad, tile_m};
+                    VkSpreadConfig sc = {true, false, false, false, wg_size, t_j, b_per_wg, win_elems, nfft / win_elems, win_elems + grid_pad, tile_m};
                     int res_wgs = (int)(dev_cfg->local_mem_size / (smem_b > 0 ? smem_b : 1u));
                     if (res_wgs > 4) res_wgs = 4;
                     int act_w = res_wgs * (wg_size / (int)sg_unit > 0 ? wg_size / (int)sg_unit : 1);
                     int score = (act_w < 16 ? act_w : 16) * 20 + (b_per_wg < 32 ? b_per_wg : 32) * 10;
                     if (t_j < w) score += 25;
+                    if (prec == VK_PREC_DOUBLE || prec == VK_PREC_DF) {
+                        score += (win_elems >= 64 && win_elems <= 128) ? 45 : 15;
+                    }
                     if (sc.num_wins == 1)
                         score += 30;
                     else if (sc.num_wins <= 4)
                         score += 18;
                     else
-                        score -= log2_pow2_i(sc.num_wins) * 8;
-                    if (win_elems < 128) score -= 25;
+                        score -= log2_pow2_i(sc.num_wins) * 6;
+                    if (win_elems < 128) score -= (win_elems == 64 ? 5 : 25);
 
                     VkSpreadCandidate cand = {0};
                     snprintf(cand.variant_id, sizeof(cand.variant_id), "%s", id);
@@ -907,17 +1036,50 @@ static size_t build_spread_candidates(const VkDeviceFftConfig* dev_cfg, VkPrecKi
                 }
             }
         }
+    }
 
-        /* Stable insertion sort descending by score */
-        for (size_t i = 1; i < n; ++i) {
-            VkSpreadCandidate key = out[i];
-            size_t j = i;
-            while (j > 0 && out[j - 1].score < key.score) {
-                out[j] = out[j - 1];
-                --j;
-            }
-            out[j] = key;
+    /* Option 2b: point-parallel native atomic float candidates (f/d when hardware-supported) */
+    if (dev_cfg->is_gpu && ((prec == VK_PREC_FLOAT && dev_cfg->has_atomic_f32) || (prec == VK_PREC_DOUBLE && dev_cfg->has_atomic_f64))) {
+        const int wg_hi = (dev_cfg->max_work_group_size >= 256u) ? 256 : (int)pow2_floor_i((int)dev_cfg->max_work_group_size);
+        const int wg_lo = (wg_hi >= 128) ? 128 : wg_hi;
+        const int t_j_lo = pow2_floor_i(w);
+        const struct {
+            int wg;
+            int tj;
+            int bonus;
+        } acfgs[4] = {
+            {wg_hi, t_j_lo, 390},
+            {wg_hi, t_j_hi, 375},
+            {wg_hi, 1, 360},
+            {wg_lo, t_j_lo, 345},
+        };
+        for (int ai = 0; ai < 4; ++ai) {
+            if (acfgs[ai].wg < acfgs[ai].tj || n >= cap) continue;
+            char id[64];
+            snprintf(id, sizeof(id), "point_atomic_wg%d_tj%d", acfgs[ai].wg, acfgs[ai].tj);
+            bool dup = false;
+            for (size_t k = 0; k < n; ++k)
+                if (strcmp(out[k].variant_id, id) == 0) dup = true;
+            if (dup) continue;
+            VkSpreadConfig sc = {false, false, false, true, acfgs[ai].wg, acfgs[ai].tj, 1, nfft, 1, nfft, 1};
+            VkSpreadCandidate cand = {0};
+            snprintf(cand.variant_id, sizeof(cand.variant_id), "%s", id);
+            cand.cfg = sc;
+            cand.smem_bytes = 0u;
+            cand.score = acfgs[ai].bonus;
+            out[n++] = cand;
         }
+    }
+
+    /* Stable insertion sort descending by score */
+    for (size_t i = 1; i < n; ++i) {
+        VkSpreadCandidate key = out[i];
+        size_t j = i;
+        while (j > 0 && out[j - 1].score < key.score) {
+            out[j] = out[j - 1];
+            --j;
+        }
+        out[j] = key;
     }
 
     if ((!dev_cfg->has_native_local_mem || n == 0) && n < cap) {
@@ -998,7 +1160,9 @@ static size_t build_deconv_candidates(const VkDeviceFftConfig* dev_cfg, size_t e
 
 typedef struct VkBucketCacheEntry {
     int win_elems;
-    VkBufferAlloc cnt, off, m, bf, bs, bw;
+    int max_tasks;
+    int max_part_slots;
+    VkBufferAlloc cnt, off, m, bf, bs, bw, tasks, red, ind;
 } VkBucketCacheEntry;
 
 typedef struct VkSpreadTuneCtx {
@@ -1007,12 +1171,28 @@ typedef struct VkSpreadTuneCtx {
     const VkSpreadCandidate* cands;
     const size_t* cand_indices;
     VkBufferAlloc* d_tune_y;
+    VkBufferAlloc* d_tune_part;
     VkBucketCacheEntry* bcache;
     size_t bcache_len;
     size_t tune_bs;
     int target_cons_wg;
     bool phase_b;
+    bool include_bucket_cost;
 } VkSpreadTuneCtx;
+
+static void calc_task_limits(const VkDeviceFftConfig* dev_cfg, int M, int num_wins, int win_elems, size_t chunk_bs, size_t complex_bytes, int* out_max_tasks,
+                             int* out_max_part_slots) {
+    int base_split = (2 * M) / 64 + 64;
+    int max_t = num_wins + base_split + 64;
+    size_t tile_bytes = (size_t)(win_elems > 0 ? win_elems : 64) * (chunk_bs > 0 ? chunk_bs : 1u) * (complex_bytes > 0 ? complex_bytes : 8u);
+    size_t cap_bytes = (dev_cfg->global_mem_size >= ((size_t)4u << 30)) ? ((size_t)8u << 20) : ((size_t)2u << 20);
+    int max_p = (tile_bytes > 0u) ? (int)(cap_bytes / tile_bytes) : 256;
+    if (max_p > base_split + 128) max_p = base_split + 128;
+    if (max_p < 64) max_p = 64;
+    if (max_t < max_p + num_wins) max_t = max_p + num_wins;
+    *out_max_tasks = max_t;
+    *out_max_part_slots = max_p;
+}
 
 static const VkBucketCacheEntry* find_bcache(const VkSpreadTuneCtx* tc, int win_elems) {
     for (size_t i = 0; i < tc->bcache_len; ++i) {
@@ -1031,21 +1211,42 @@ static bool spread_bench_run(size_t pos, int reps, void* user) {
     VkBufferSlice w_s = vk_buf_slice(&plan->d_weights, 0, VK_WHOLE_SIZE);
     VkBufferSlice off_s = {0};
     VkBufferSlice bm_s = {0};
+    VkBufferSlice tasks_s = {0};
+    VkBufferSlice red_s = {0};
+    VkBufferSlice ind_s = {0};
+    VkBufferSlice part_s =
+        (tc->d_tune_part && tc->d_tune_part->buffer != VK_NULL_HANDLE) ? vk_buf_slice(tc->d_tune_part, 0, VK_WHOLE_SIZE) : (VkBufferSlice){0};
+    const VkBucketCacheEntry* bc = nullptr;
     if (sc->use_smem && sc->num_wins > 1) {
-        const VkBucketCacheEntry* bc = find_bcache(tc, sc->win_elems);
+        bc = find_bcache(tc, sc->win_elems);
         if (!bc) return false;
         off_s = vk_buf_slice(&bc->off, 0, VK_WHOLE_SIZE);
         bm_s = vk_buf_slice(&bc->m, 0, VK_WHOLE_SIZE);
         first_s = vk_buf_slice(&bc->bf, 0, VK_WHOLE_SIZE);
         shift_s = vk_buf_slice(&bc->bs, 0, VK_WHOLE_SIZE);
         w_s = vk_buf_slice(&bc->bw, 0, VK_WHOLE_SIZE);
+        tasks_s = vk_buf_slice(&bc->tasks, 0, VK_WHOLE_SIZE);
+        red_s = vk_buf_slice(&bc->red, 0, VK_WHOLE_SIZE);
+        ind_s = vk_buf_slice(&bc->ind, 0, VK_WHOLE_SIZE);
     }
 
     if (!vk_batch_begin(tc->batch)) return false;
     for (int r = 0; r < reps; ++r) {
         if (r > 0) vk_batch_barrier_c2c(tc->batch);
+        if (tc->include_bucket_cost && sc->use_smem && sc->num_wins > 1) {
+            if (!record_build_window_buckets(plan, tc->batch, plan->M, sc->win_elems, sc->num_wins, vk_buf_slice(&bc->cnt, 0, VK_WHOLE_SIZE), off_s, bm_s,
+                                             tasks_s, red_s, ind_s, bc->max_tasks, bc->max_part_slots, true, false)) {
+                return false;
+            }
+            vk_batch_barrier_c2c(tc->batch);
+            if (!record_pack_bucket_geom(plan, tc->batch, sc->num_wins, 2 * plan->M, off_s, bm_s, first_s, shift_s, w_s)) {
+                return false;
+            }
+            vk_batch_barrier_c2c(tc->batch);
+        }
         if (!record_spread_cfg(plan, tc->batch, sc, w_s, first_s, shift_s, off_s, bm_s, vk_buf_slice(tc->d_tune_y, 0, VK_WHOLE_SIZE), 0u,
-                               vk_buf_slice(&plan->d_fft_buf, 0, VK_WHOLE_SIZE), plan->M, tc->tune_bs, false)) {
+                               vk_buf_slice(&plan->d_fft_buf, 0, VK_WHOLE_SIZE), tasks_s, red_s, ind_s, part_s, (sc->use_smem && sc->num_wins > 1), plan->M,
+                               tc->tune_bs, false)) {
             return false;
         }
     }
@@ -1063,6 +1264,7 @@ static bool spread_bench_conserv(size_t a_pos, size_t b_pos, void* user) {
         if (ca->smem_bytes != cb->smem_bytes) return ca->smem_bytes < cb->smem_bytes;
         return ca->score > cb->score;
     }
+    if (ca->cfg.use_point_atomic != cb->cfg.use_point_atomic) return !ca->cfg.use_point_atomic;
     if (ca->cfg.use_reg_acc != cb->cfg.use_reg_acc) return !ca->cfg.use_reg_acc;
     if (ca->cfg.use_reg_acc) {
         int qa = ca->cfg.win_elems / (ca->cfg.t_j > 0 ? ca->cfg.t_j : 1);
@@ -1111,13 +1313,24 @@ static void fill_synth_scalar(void* dst, VkPrecKind prec, size_t n, uint64_t see
 
 static bool allocate_window_buckets(VkNufft1Plan* plan) {
     if (plan->d_bucket_counts.buffer != VK_NULL_HANDLE) return true;
+    const VkDeviceFftConfig* dev_cfg = vk_ctx_config(plan->ctx);
     size_t max_ent = 2u * (size_t)plan->M_cap;
+    int max_t = 0, max_p = 0;
+    calc_task_limits(dev_cfg, plan->M_cap, plan->spread_cfg.num_wins, plan->spread_cfg.win_elems, plan->chunk_bs, plan->complex_bytes, &max_t, &max_p);
+    plan->max_tasks = max_t;
+    plan->max_part_slots = max_p;
+    plan->use_task_list = (plan->spread_cfg.use_smem && plan->spread_cfg.num_wins > 1);
+    size_t part_bytes = (size_t)max_p * plan->chunk_bs * (size_t)plan->spread_cfg.win_elems * plan->complex_bytes;
     if (!vk_buf_create(plan->ctx, (size_t)plan->spread_cfg.num_wins * sizeof(int32_t), VK_MEM_DEVICE_LOCAL, &plan->d_bucket_counts) ||
         !vk_buf_create(plan->ctx, (size_t)(plan->spread_cfg.num_wins + 1) * sizeof(int32_t), VK_MEM_DEVICE_LOCAL, &plan->d_bucket_off) ||
         !vk_buf_create(plan->ctx, max_ent * sizeof(int32_t), VK_MEM_DEVICE_LOCAL, &plan->d_bucket_m) ||
         !vk_buf_create(plan->ctx, max_ent * sizeof(int32_t), VK_MEM_DEVICE_LOCAL, &plan->d_b_first) ||
         !vk_buf_create(plan->ctx, max_ent * plan->complex_bytes, VK_MEM_DEVICE_LOCAL, &plan->d_b_shift) ||
-        !vk_buf_create(plan->ctx, max_ent * (size_t)plan->w * plan->scalar_bytes, VK_MEM_DEVICE_LOCAL, &plan->d_b_weights)) {
+        !vk_buf_create(plan->ctx, max_ent * (size_t)plan->w * plan->scalar_bytes, VK_MEM_DEVICE_LOCAL, &plan->d_b_weights) ||
+        !vk_buf_create(plan->ctx, (size_t)max_t * 16u, VK_MEM_DEVICE_LOCAL, &plan->d_tasks) ||
+        !vk_buf_create(plan->ctx, (size_t)max_t * 16u, VK_MEM_DEVICE_LOCAL, &plan->d_reduce_wins) ||
+        !vk_buf_create(plan->ctx, 64u, VK_MEM_DEVICE_LOCAL, &plan->d_indirect_cmds) ||
+        !vk_buf_create(plan->ctx, part_bytes, VK_MEM_DEVICE_LOCAL, &plan->d_part_tiles)) {
         return false;
     }
     return true;
@@ -1126,7 +1339,7 @@ static bool allocate_window_buckets(VkNufft1Plan* plan) {
 bool vk_nufft1_plan_init(VkNufft1Plan* plan, VkDeviceContext* ctx, VkPrecKind prec, int sign, int M, int N, int w, VkPswfMode mode, size_t max_bs,
                          const VkNufft1LaunchConfig* cfg) {
     memset(plan, 0, sizeof(*plan));
-    if (!ctx || M <= 0 || N < 512 || N > (1 << 17) || (N & (N - 1)) != 0) return false;
+    if (!ctx || M <= 0 || N < 512 || N > (1 << 23) || (N & (N - 1)) != 0) return false;
     if (mode == VK_PSWF43 && (N % 4) != 0) return false;
     if (!valid_width_for_prec(prec, w)) return false;
 
@@ -1193,10 +1406,10 @@ bool vk_nufft1_plan_init(VkNufft1Plan* plan, VkDeviceContext* ctx, VkPrecKind pr
     size_t chosen_spread = 0;
     bool need_spread_tune = false;
     bool has_spread_ov = plan->launch_cfg.spread_variant_override[0] != '\0' || plan->launch_cfg.fft_cfg.allow_emulated_local_mem;
-    bool allow_rt_tune = (plan->max_bs >= 32u) || (plan->launch_cfg.fft_cfg.autotune == VK_AUTOTUNE_FORCE);
+    bool allow_rt_tune = (M >= 512) || (plan->max_bs >= 8u) || (plan->launch_cfg.fft_cfg.autotune == VK_AUTOTUNE_FORCE);
     int m_bin = (M <= 128) ? 0 : ((M <= 1024) ? 1 : ((M <= 8192) ? 2 : 3));
     char spr_slot[64], spr_key[512];
-    snprintf(spr_slot, sizeof(spr_slot), "nufft1_spr2_w%d_m%d", w, m_bin);
+    snprintf(spr_slot, sizeof(spr_slot), "nufft1_spr3_w%d_m%d", w, m_bin);
     vk_autotune_make_key(dev_cfg, vk_prec_tag(prec), plan->log_nfft, spr_slot, plan->sign, spr_key, sizeof(spr_key));
 
     if (plan->launch_cfg.spread_variant_override[0] != '\0') {
@@ -1276,19 +1489,24 @@ bool vk_nufft1_plan_init(VkNufft1Plan* plan, VkDeviceContext* ctx, VkPrecKind pr
         return false;
     }
 
-    /* 4. Two-phase interleaved spreading autotuner */
+    /* 4. Two-phase interleaved spreading autotuner (compares 2a active-task buckets vs 2b point-atomic) */
     if (need_spread_tune) {
         size_t phase_a[16];
         size_t n_pa = 0;
-        size_t n_reg = 0, n_smem = 0;
+        size_t n_reg = 0, n_smem = 0, n_atom = 0;
 
+        for (size_t i = 0; i < ncands && n_atom < 3u && n_pa < 16u; ++i) {
+            if (!cands[i].cfg.use_point_atomic) continue;
+            phase_a[n_pa++] = i;
+            ++n_atom;
+        }
         for (size_t i = 0; i < ncands && n_reg < 4u && n_pa < 16u; ++i) {
             if (!cands[i].cfg.use_smem || !cands[i].cfg.use_reg_acc) continue;
             bool seen = false;
             for (size_t k = 0; k < n_pa; ++k) {
                 const VkSpreadConfig* p = &cands[phase_a[k]].cfg;
                 if (p->use_smem == cands[i].cfg.use_smem && p->use_reg_acc == cands[i].cfg.use_reg_acc && p->use_cpu_direct == cands[i].cfg.use_cpu_direct &&
-                    p->win_elems == cands[i].cfg.win_elems && p->t_j == cands[i].cfg.t_j)
+                    p->use_point_atomic == cands[i].cfg.use_point_atomic && p->win_elems == cands[i].cfg.win_elems && p->t_j == cands[i].cfg.t_j)
                     seen = true;
             }
             if (!seen) {
@@ -1302,7 +1520,7 @@ bool vk_nufft1_plan_init(VkNufft1Plan* plan, VkDeviceContext* ctx, VkPrecKind pr
             for (size_t k = 0; k < n_pa; ++k) {
                 const VkSpreadConfig* p = &cands[phase_a[k]].cfg;
                 if (p->use_smem == cands[i].cfg.use_smem && p->use_reg_acc == cands[i].cfg.use_reg_acc && p->use_cpu_direct == cands[i].cfg.use_cpu_direct &&
-                    p->win_elems == cands[i].cfg.win_elems && p->t_j == cands[i].cfg.t_j)
+                    p->use_point_atomic == cands[i].cfg.use_point_atomic && p->win_elems == cands[i].cfg.win_elems && p->t_j == cands[i].cfg.t_j)
                     seen = true;
             }
             if (!seen) {
@@ -1313,8 +1531,10 @@ bool vk_nufft1_plan_init(VkNufft1Plan* plan, VkDeviceContext* ctx, VkPrecKind pr
 
         if (n_pa > 1u) {
             size_t tune_bs = plan->chunk_bs;
-            VkBufferAlloc d_tune_y = {0};
-            if (vk_buf_create(ctx, tune_bs * (size_t)M * plan->complex_bytes, VK_MEM_DEVICE_LOCAL, &d_tune_y)) {
+            size_t tune_part_bytes = (dev_cfg->global_mem_size >= ((size_t)4u << 30)) ? ((size_t)8u << 20) : ((size_t)2u << 20);
+            VkBufferAlloc d_tune_y = {0}, d_tune_part = {0};
+            if (vk_buf_create(ctx, tune_bs * (size_t)M * plan->complex_bytes, VK_MEM_DEVICE_LOCAL, &d_tune_y) &&
+                vk_buf_create(ctx, tune_part_bytes, VK_MEM_DEVICE_LOCAL, &d_tune_part)) {
                 size_t total_y = tune_bs * (size_t)M;
                 void* h_y = malloc(total_y * plan->complex_bytes);
                 int32_t* h_first = (int32_t*)malloc((size_t)M * sizeof(int32_t));
@@ -1322,8 +1542,24 @@ bool vk_nufft1_plan_init(VkNufft1Plan* plan, VkDeviceContext* ctx, VkPrecKind pr
                 void* h_shift = malloc((size_t)M * plan->complex_bytes);
                 if (h_y && h_first && h_w && h_shift) {
                     fill_synth_complex(h_y, prec, total_y, 17ULL);
-                    for (int m = 0; m < M; ++m) {
-                        h_first[m] = (int32_t)(((uint64_t)m * 2654435761ULL) & (uint64_t)(plan->nfft - 1));
+                    if (M >= 4096) {
+                        /* Realistic 50% clustered / 50% distributed synthetic gridding pattern */
+                        int half = M / 2;
+                        int nsec = 4;
+                        int sec_span = (plan->nfft / 64 > 16) ? (plan->nfft / 64) : 16;
+                        for (int m = 0; m < half; ++m) {
+                            int s = (m * nsec) / half;
+                            int base = (int)(((int64_t)s * (int64_t)plan->nfft) / nsec);
+                            int off = (int)((uint64_t)(m * 7 + (m % 17)) % (uint64_t)sec_span);
+                            h_first[m] = (base + off) & (plan->nfft - 1);
+                        }
+                        for (int m = half; m < M; ++m) {
+                            h_first[m] = (int32_t)(((uint64_t)m * 2654435761ULL) & (uint64_t)(plan->nfft - 1));
+                        }
+                    } else {
+                        for (int m = 0; m < M; ++m) {
+                            h_first[m] = (int32_t)(((uint64_t)m * 2654435761ULL) & (uint64_t)(plan->nfft - 1));
+                        }
                     }
                     fill_synth_scalar(h_w, prec, (size_t)M * (size_t)w, 3ULL);
                     fill_synth_complex(h_shift, prec, (size_t)M, 101ULL);
@@ -1348,15 +1584,24 @@ bool vk_nufft1_plan_init(VkNufft1Plan* plan, VkDeviceContext* ctx, VkPrecKind pr
                             if (exists || bcache_len >= 16u) continue;
                             VkBucketCacheEntry* bc = &bcache[bcache_len];
                             bc->win_elems = sc->win_elems;
+                            calc_task_limits(dev_cfg, M, sc->num_wins, sc->win_elems, tune_bs, plan->complex_bytes, &bc->max_tasks, &bc->max_part_slots);
+                            size_t tile_bytes = (size_t)sc->win_elems * tune_bs * plan->complex_bytes;
+                            int fit_p = (tile_bytes > 0u) ? (int)(tune_part_bytes / tile_bytes) : bc->max_part_slots;
+                            if (fit_p < bc->max_part_slots) bc->max_part_slots = fit_p;
                             size_t max_ent = 2u * (size_t)M;
                             if (vk_buf_create(ctx, (size_t)sc->num_wins * sizeof(int32_t), VK_MEM_DEVICE_LOCAL, &bc->cnt) &&
                                 vk_buf_create(ctx, (size_t)(sc->num_wins + 1) * sizeof(int32_t), VK_MEM_DEVICE_LOCAL, &bc->off) &&
                                 vk_buf_create(ctx, max_ent * sizeof(int32_t), VK_MEM_DEVICE_LOCAL, &bc->m) &&
                                 vk_buf_create(ctx, max_ent * sizeof(int32_t), VK_MEM_DEVICE_LOCAL, &bc->bf) &&
                                 vk_buf_create(ctx, max_ent * plan->complex_bytes, VK_MEM_DEVICE_LOCAL, &bc->bs) &&
-                                vk_buf_create(ctx, max_ent * (size_t)w * plan->scalar_bytes, VK_MEM_DEVICE_LOCAL, &bc->bw) && vk_batch_begin(&init_batch) &&
+                                vk_buf_create(ctx, max_ent * (size_t)w * plan->scalar_bytes, VK_MEM_DEVICE_LOCAL, &bc->bw) &&
+                                vk_buf_create(ctx, (size_t)bc->max_tasks * 16u, VK_MEM_DEVICE_LOCAL, &bc->tasks) &&
+                                vk_buf_create(ctx, (size_t)bc->max_tasks * 16u, VK_MEM_DEVICE_LOCAL, &bc->red) &&
+                                vk_buf_create(ctx, 64u, VK_MEM_DEVICE_LOCAL, &bc->ind) && vk_batch_begin(&init_batch) &&
                                 record_build_window_buckets(plan, &init_batch, M, sc->win_elems, sc->num_wins, vk_buf_slice(&bc->cnt, 0, VK_WHOLE_SIZE),
-                                                            vk_buf_slice(&bc->off, 0, VK_WHOLE_SIZE), vk_buf_slice(&bc->m, 0, VK_WHOLE_SIZE), false) &&
+                                                            vk_buf_slice(&bc->off, 0, VK_WHOLE_SIZE), vk_buf_slice(&bc->m, 0, VK_WHOLE_SIZE),
+                                                            vk_buf_slice(&bc->tasks, 0, VK_WHOLE_SIZE), vk_buf_slice(&bc->red, 0, VK_WHOLE_SIZE),
+                                                            vk_buf_slice(&bc->ind, 0, VK_WHOLE_SIZE), bc->max_tasks, bc->max_part_slots, true, false) &&
                                 (vk_batch_barrier_c2c(&init_batch), true) &&
                                 record_pack_bucket_geom(plan, &init_batch, sc->num_wins, (int)max_ent, vk_buf_slice(&bc->off, 0, VK_WHOLE_SIZE),
                                                         vk_buf_slice(&bc->m, 0, VK_WHOLE_SIZE), vk_buf_slice(&bc->bf, 0, VK_WHOLE_SIZE),
@@ -1370,12 +1615,16 @@ bool vk_nufft1_plan_init(VkNufft1Plan* plan, VkDeviceContext* ctx, VkPrecKind pr
                                 vk_buf_destroy(&bc->bf);
                                 vk_buf_destroy(&bc->bs);
                                 vk_buf_destroy(&bc->bw);
+                                vk_buf_destroy(&bc->tasks);
+                                vk_buf_destroy(&bc->red);
+                                vk_buf_destroy(&bc->ind);
                             }
                         }
 
                         VkSpreadTuneCtx tc = {
-                            plan,  &init_batch, cands, phase_a, &d_tune_y, bcache, bcache_len, tune_bs, (int)vk_device_clamp_pow2_wg(dev_cfg, 256u, 0u, 128u),
-                            false,
+                            plan,         &init_batch, cands,      phase_a, &d_tune_y,
+                            &d_tune_part, bcache,      bcache_len, tune_bs, (int)vk_device_clamp_pow2_wg(dev_cfg, 256u, 0u, 128u),
+                            false,        true,
                         };
                         VkInterleavedBenchResult res_a = vk_run_interleaved_bench(n_pa, spread_bench_run, spread_bench_conserv, &tc, 5, 2.0, 16, 0.015, 0.06);
                         if (res_a.ok) {
@@ -1387,7 +1636,7 @@ bool vk_nufft1_plan_init(VkNufft1Plan* plan, VkDeviceContext* ctx, VkPrecKind pr
                             }
 
                             /* Phase B: wg_size refinement on winning family */
-                            if (cands[best_idx].cfg.use_smem) {
+                            if (cands[best_idx].cfg.use_smem || cands[best_idx].cfg.use_point_atomic) {
                                 size_t phase_b[8];
                                 size_t n_pb = 0;
                                 phase_b[n_pb++] = best_idx;
@@ -1396,13 +1645,14 @@ bool vk_nufft1_plan_init(VkNufft1Plan* plan, VkDeviceContext* ctx, VkPrecKind pr
                                     if (i == best_idx) continue;
                                     const VkSpreadConfig* p = &cands[i].cfg;
                                     if (p->use_smem == wf->use_smem && p->use_reg_acc == wf->use_reg_acc && p->use_cpu_direct == wf->use_cpu_direct &&
-                                        p->win_elems == wf->win_elems && p->t_j == wf->t_j) {
+                                        p->use_point_atomic == wf->use_point_atomic && p->win_elems == wf->win_elems && p->t_j == wf->t_j) {
                                         phase_b[n_pb++] = i;
                                     }
                                 }
                                 if (n_pb > 1u) {
                                     tc.cand_indices = phase_b;
                                     tc.phase_b = true;
+                                    tc.include_bucket_cost = false;
                                     VkInterleavedBenchResult res_b =
                                         vk_run_interleaved_bench(n_pb, spread_bench_run, spread_bench_conserv, &tc, 5, 2.0, 16, 0.015, 0.06);
                                     if (res_b.ok) {
@@ -1436,6 +1686,9 @@ bool vk_nufft1_plan_init(VkNufft1Plan* plan, VkDeviceContext* ctx, VkPrecKind pr
                             vk_buf_destroy(&bcache[bi].bf);
                             vk_buf_destroy(&bcache[bi].bs);
                             vk_buf_destroy(&bcache[bi].bw);
+                            vk_buf_destroy(&bcache[bi].tasks);
+                            vk_buf_destroy(&bcache[bi].red);
+                            vk_buf_destroy(&bcache[bi].ind);
                         }
                     }
                 }
@@ -1445,6 +1698,7 @@ bool vk_nufft1_plan_init(VkNufft1Plan* plan, VkDeviceContext* ctx, VkPrecKind pr
                 free(h_shift);
                 vk_buf_destroy(&d_tune_y);
             }
+            vk_buf_destroy(&d_tune_part);
         }
     }
 
@@ -1498,6 +1752,10 @@ void vk_nufft1_plan_destroy(VkNufft1Plan* plan) {
     vk_buf_destroy(&plan->d_b_first);
     vk_buf_destroy(&plan->d_b_shift);
     vk_buf_destroy(&plan->d_b_weights);
+    vk_buf_destroy(&plan->d_tasks);
+    vk_buf_destroy(&plan->d_reduce_wins);
+    vk_buf_destroy(&plan->d_indirect_cmds);
+    vk_buf_destroy(&plan->d_part_tiles);
     vk_buf_destroy(&plan->d_fft_buf);
     vk_buf_destroy(&plan->d_spread_partials);
     vk_dif_plan_destroy(&plan->fft_plan);
@@ -1524,12 +1782,17 @@ bool vk_nufft1_ensure_point_capacity(VkNufft1Plan* plan, int M) {
     }
 
     if (plan->spread_cfg.use_smem && plan->spread_cfg.num_wins > 1) {
+        const VkDeviceFftConfig* dev_cfg = vk_ctx_config(plan->ctx);
         size_t max_ent = 2u * (size_t)new_cap;
-        VkBufferAlloc nbm = {0}, nbf = {0}, nbs = {0}, nbw = {0};
+        int max_t = 0, max_p = 0;
+        calc_task_limits(dev_cfg, new_cap, plan->spread_cfg.num_wins, plan->spread_cfg.win_elems, plan->chunk_bs, plan->complex_bytes, &max_t, &max_p);
+        VkBufferAlloc nbm = {0}, nbf = {0}, nbs = {0}, nbw = {0}, ntasks = {0}, nred = {0};
         if (!vk_buf_create(plan->ctx, max_ent * sizeof(int32_t), VK_MEM_DEVICE_LOCAL, &nbm) ||
             !vk_buf_create(plan->ctx, max_ent * sizeof(int32_t), VK_MEM_DEVICE_LOCAL, &nbf) ||
             !vk_buf_create(plan->ctx, max_ent * plan->complex_bytes, VK_MEM_DEVICE_LOCAL, &nbs) ||
-            !vk_buf_create(plan->ctx, max_ent * (size_t)plan->w * plan->scalar_bytes, VK_MEM_DEVICE_LOCAL, &nbw)) {
+            !vk_buf_create(plan->ctx, max_ent * (size_t)plan->w * plan->scalar_bytes, VK_MEM_DEVICE_LOCAL, &nbw) ||
+            !vk_buf_create(plan->ctx, (size_t)max_t * 16u, VK_MEM_DEVICE_LOCAL, &ntasks) ||
+            !vk_buf_create(plan->ctx, (size_t)max_t * 16u, VK_MEM_DEVICE_LOCAL, &nred)) {
             vk_buf_destroy(&nf);
             vk_buf_destroy(&ns);
             vk_buf_destroy(&nw);
@@ -1537,16 +1800,32 @@ bool vk_nufft1_ensure_point_capacity(VkNufft1Plan* plan, int M) {
             vk_buf_destroy(&nbf);
             vk_buf_destroy(&nbs);
             vk_buf_destroy(&nbw);
+            vk_buf_destroy(&ntasks);
+            vk_buf_destroy(&nred);
             return false;
         }
         vk_buf_destroy(&plan->d_bucket_m);
         vk_buf_destroy(&plan->d_b_first);
         vk_buf_destroy(&plan->d_b_shift);
         vk_buf_destroy(&plan->d_b_weights);
+        vk_buf_destroy(&plan->d_tasks);
+        vk_buf_destroy(&plan->d_reduce_wins);
         plan->d_bucket_m = nbm;
         plan->d_b_first = nbf;
         plan->d_b_shift = nbs;
         plan->d_b_weights = nbw;
+        plan->d_tasks = ntasks;
+        plan->d_reduce_wins = nred;
+        plan->max_tasks = max_t;
+        if (max_p > plan->max_part_slots) {
+            size_t part_bytes = (size_t)max_p * plan->chunk_bs * (size_t)plan->spread_cfg.win_elems * plan->complex_bytes;
+            VkBufferAlloc npart = {0};
+            if (vk_buf_create(plan->ctx, part_bytes, VK_MEM_DEVICE_LOCAL, &npart)) {
+                vk_buf_destroy(&plan->d_part_tiles);
+                plan->d_part_tiles = npart;
+                plan->max_part_slots = max_p;
+            }
+        }
     }
 
     vk_buf_destroy(&plan->d_first);
@@ -1580,7 +1859,9 @@ bool vk_nufft1_record_set_points(VkNufft1Plan* plan, VkCmdBatch* batch, VkBuffer
         vk_batch_barrier_tc2c(batch);
         if (!record_build_window_buckets(plan, batch, M, plan->spread_cfg.win_elems, plan->spread_cfg.num_wins,
                                          vk_buf_slice(&plan->d_bucket_counts, 0, VK_WHOLE_SIZE), vk_buf_slice(&plan->d_bucket_off, 0, VK_WHOLE_SIZE),
-                                         vk_buf_slice(&plan->d_bucket_m, 0, VK_WHOLE_SIZE), true)) {
+                                         vk_buf_slice(&plan->d_bucket_m, 0, VK_WHOLE_SIZE), vk_buf_slice(&plan->d_tasks, 0, VK_WHOLE_SIZE),
+                                         vk_buf_slice(&plan->d_reduce_wins, 0, VK_WHOLE_SIZE), vk_buf_slice(&plan->d_indirect_cmds, 0, VK_WHOLE_SIZE),
+                                         plan->max_tasks, plan->max_part_slots, plan->use_task_list, true)) {
             return false;
         }
         vk_batch_barrier_c2c(batch);
@@ -1705,6 +1986,10 @@ bool vk_nufft1_record_execute(VkNufft1Plan* plan, VkCmdBatch* batch, VkBufferSli
     VkBufferSlice w_s = vk_buf_slice(use_packed ? &plan->d_b_weights : &plan->d_weights, 0, VK_WHOLE_SIZE);
     VkBufferSlice off_s = use_packed ? vk_buf_slice(&plan->d_bucket_off, 0, VK_WHOLE_SIZE) : (VkBufferSlice){0};
     VkBufferSlice bm_s = use_packed ? vk_buf_slice(&plan->d_bucket_m, 0, VK_WHOLE_SIZE) : (VkBufferSlice){0};
+    VkBufferSlice tasks_s = (use_packed && plan->use_task_list) ? vk_buf_slice(&plan->d_tasks, 0, VK_WHOLE_SIZE) : (VkBufferSlice){0};
+    VkBufferSlice red_s = (use_packed && plan->use_task_list) ? vk_buf_slice(&plan->d_reduce_wins, 0, VK_WHOLE_SIZE) : (VkBufferSlice){0};
+    VkBufferSlice ind_s = (use_packed && plan->use_task_list) ? vk_buf_slice(&plan->d_indirect_cmds, 0, VK_WHOLE_SIZE) : (VkBufferSlice){0};
+    VkBufferSlice part_s = (use_packed && plan->use_task_list) ? vk_buf_slice(&plan->d_part_tiles, 0, VK_WHOLE_SIZE) : (VkBufferSlice){0};
     VkBufferSlice fft_s = vk_buf_slice(&plan->d_fft_buf, 0, VK_WHOLE_SIZE);
 
     for (size_t b_off = 0; b_off < bs; b_off += plan->chunk_bs) {
@@ -1713,7 +1998,8 @@ bool vk_nufft1_record_execute(VkNufft1Plan* plan, VkCmdBatch* batch, VkBufferSli
         uint32_t cur_y_off = y_offset_elems + (uint32_t)(b_off * (size_t)plan->M);
         uint32_t cur_out_off = out_offset_elems + (uint32_t)(b_off * (size_t)plan->nout);
 
-        if (!record_spread_cfg(plan, batch, &plan->spread_cfg, w_s, first_s, shift_s, off_s, bm_s, d_y, cur_y_off, fft_s, plan->M, cur_bs, true)) {
+        if (!record_spread_cfg(plan, batch, &plan->spread_cfg, w_s, first_s, shift_s, off_s, bm_s, d_y, cur_y_off, fft_s, tasks_s, red_s, ind_s, part_s,
+                               plan->use_task_list, plan->M, cur_bs, true)) {
             return false;
         }
         vk_batch_barrier_c2c(batch);

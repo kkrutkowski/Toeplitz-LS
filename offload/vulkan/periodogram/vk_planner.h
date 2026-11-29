@@ -24,6 +24,12 @@ typedef struct VkGpuPlanChoice {
     size_t slot_budget_bytes;
     size_t required_min_bytes;
     bool fits_budget;
+    bool use_flat;
+    int flat_N_w;
+    int flat_N_y;
+    int flat_nout_w;
+    int flat_nout_y;
+    int flat_m0;
     VkPswfMode mode;
 } VkGpuPlanChoice;
 
@@ -123,16 +129,18 @@ static inline VkChunkMemoryFit vk_evaluate_chunk_memory(int Nf, int M, int degre
     size_t plan_pt_bytes = (size_t)M * per_pt * 3u + (size_t)nout * (sbytes * 2u + 4u);
 
     size_t fft_elem_bytes = (size_t)nfft * cbytes;
+    size_t three_pass_min_nfft = (prec == VK_PREC_DOUBLE || prec == VK_PREC_DF) ? ((size_t)1u << 19) : ((size_t)1u << 20);
+    size_t scratch_mult = ((size_t)nfft >= three_pass_min_nfft) ? 3u : 2u;
     size_t eff_l2 = vk_device_effective_l2_bytes(dev_cfg);
-    size_t a_b = (2u * fft_elem_bytes > eff_l2) ? (2u * fft_elem_bytes) : eff_l2;
-    size_t s_b = (2u * fft_elem_bytes > slot_budget / 6u) ? (2u * fft_elem_bytes) : (slot_budget / 6u);
+    size_t a_b = (scratch_mult * fft_elem_bytes > eff_l2) ? (scratch_mult * fft_elem_bytes) : eff_l2;
+    size_t s_b = (scratch_mult * fft_elem_bytes > slot_budget / 6u) ? (scratch_mult * fft_elem_bytes) : (slot_budget / 6u);
     if (s_b > max_alloc / 2u) s_b = max_alloc / 2u;
     size_t plan_fft_budget = (a_b < s_b) ? a_b : s_b;
-    size_t plan_bs = plan_fft_budget / (2u * fft_elem_bytes > 0u ? 2u * fft_elem_bytes : 1u);
+    size_t plan_bs = plan_fft_budget / (scratch_mult * fft_elem_bytes > 0u ? scratch_mult * fft_elem_bytes : 1u);
     if (plan_bs < 2u) plan_bs = 2u;
     if (plan_bs > 512u) plan_bs = 512u;
     if (prec == VK_PREC_HALF && (plan_bs & 1u)) ++plan_bs;
-    size_t plan_fft_bytes = 2u * plan_bs * fft_elem_bytes;
+    size_t plan_fft_bytes = scratch_mult * plan_bs * fft_elem_bytes;
 
     size_t fixed_total = in_bytes + out_bytes + cond_bytes + plan_pt_bytes + plan_fft_bytes;
     fit.plan_max_bs = plan_bs;
@@ -183,21 +191,18 @@ static inline VkChunkMemoryFit vk_evaluate_chunk_memory(int Nf, int M, int degre
     return fit;
 }
 
-static inline double vk_eval_gpu_block_cost(int Nf, int M, int degree, bool is_ihs, VkPswfMode mode, VkPrecKind prec, int N_block,
-                                            const VkDeviceFftConfig* dev_cfg, int num_slots, double fp64_to_fp32_ratio) {
-    int nout = vk_nufft1_nout(N_block, mode);
-    int nfft = 2 * N_block;
-    int log_nfft = 0;
-    while ((1 << log_nfft) < nfft) ++log_nfft;
-    int w = vk_kernel_width_for(prec, mode);
-    double B = ceil((double)Nf / (double)nout);
-    double n_exec = is_ihs ? (double)degree : (double)(3 * degree);
-    double n_factors = is_ihs ? (double)degree : (double)(2 * degree);
+static inline double vk_eval_fp64_alu_mult(VkPrecKind prec, double fp64_to_fp32_ratio) {
+    if (prec == VK_PREC_DOUBLE && fp64_to_fp32_ratio > 0.0 && fp64_to_fp32_ratio < 0.45) {
+        double m = sqrt(0.5 / fp64_to_fp32_ratio);
+        if (m < 1.0) m = 1.0;
+        if (m > 3.0) m = 3.0;
+        return m;
+    }
+    return 1.0;
+}
 
-    size_t cbytes = vk_complex_bytes_for(prec);
-    size_t smem_elem_bytes = (prec == VK_PREC_HALF) ? 8u : cbytes;
-    double prec_bytes = (double)cbytes;
-
+static inline double vk_eval_fft_pass_mult(const VkDeviceFftConfig* dev_cfg, VkPrecKind prec, size_t nfft) {
+    size_t smem_elem_bytes = (prec == VK_PREC_HALF) ? 8u : vk_complex_bytes_for(prec);
     size_t smem_usable = dev_cfg->local_mem_size - (dev_cfg->local_mem_size / 16u);
     size_t sp_nfft = 2048u;
     if (dev_cfg->has_native_local_mem && smem_usable >= 4096u) {
@@ -206,76 +211,154 @@ static inline double vk_eval_gpu_block_cost(int Nf, int M, int degree, bool is_i
         if (sp_nfft < 1024u) sp_nfft = 1024u;
         if (sp_nfft > sp_cap) sp_nfft = sp_cap;
     }
+    size_t three_pass_nfft = (prec == VK_PREC_DOUBLE || prec == VK_PREC_DF) ? ((size_t)1u << 19) : ((size_t)1u << 20);
+    if (nfft >= three_pass_nfft) return 1.75;
+    if (nfft > 4u * sp_nfft) return 1.45;
+    if (nfft > sp_nfft) return 1.30;
+    return 1.0;
+}
 
-    double fp64_alu_mult = 1.0;
-    if (prec == VK_PREC_DOUBLE && fp64_to_fp32_ratio > 0.0 && fp64_to_fp32_ratio < 0.45) {
-        fp64_alu_mult = sqrt(0.5 / fp64_to_fp32_ratio);
-        if (fp64_alu_mult < 1.0) fp64_alu_mult = 1.0;
-        if (fp64_alu_mult > 3.0) fp64_alu_mult = 3.0;
-    }
+static inline double vk_eval_gpu_block_cost(int Nf, int M, int degree, bool is_ihs, VkPswfMode mode, VkPrecKind prec, int N_block, int B_chunk,
+                                            const VkDeviceFftConfig* dev_cfg, int num_slots, double fp64_to_fp32_ratio) {
+    int nout = vk_nufft1_nout(N_block, mode);
+    int nfft = 2 * N_block;
+    int log_nfft = 0;
+    while ((1 << log_nfft) < nfft) ++log_nfft;
+    int w = vk_kernel_width_for(prec, mode);
+    double B = ceil((double)Nf / (double)nout);
+    double B_chk = (B_chunk > 0) ? (double)B_chunk : B;
+    if (B_chk > B) B_chk = B;
+    double n_chunks = ceil(B / B_chk);
+    double n_exec = is_ihs ? (double)degree : (double)(3 * degree);
+    double n_factors = is_ihs ? (double)degree : (double)(2 * degree);
 
-    double fft_pass_mult = 1.0;
-    if ((size_t)nfft > 65536u)
-        fft_pass_mult = 4.0;
-    else if ((size_t)nfft > 4u * sp_nfft)
-        fft_pass_mult = 2.8;
-    else if ((size_t)nfft > sp_nfft)
-        fft_pass_mult = 2.25;
-    else if ((size_t)nfft == sp_nfft && sp_nfft >= 4096u)
-        fft_pass_mult = 1.25;
-    double fft_cost = n_exec * B * (double)nfft * (0.35 + 0.065 * (double)log_nfft) * fft_pass_mult * (prec_bytes / 8.0) * fp64_alu_mult;
+    double prec_bytes = (double)vk_complex_bytes_for(prec);
+    double fp64_alu_mult = vk_eval_fp64_alu_mult(prec, fp64_to_fp32_ratio);
+    double fft_pass_mult = vk_eval_fft_pass_mult(dev_cfg, prec, (size_t)nfft);
+    double fft_cost = n_exec * B * (double)nfft * (0.045 + 0.008 * (double)log_nfft) * fft_pass_mult * (prec_bytes / 8.0) * fp64_alu_mult;
 
-    size_t win_cap = (size_t)nfft;
-    if (dev_cfg->has_native_local_mem && smem_usable >= 4096u) {
-        win_cap = vk_pow2_floor_sz(smem_usable / (4u * smem_elem_bytes));
-        if (win_cap < 128u) win_cap = 128u;
-        if (win_cap > 4096u) win_cap = 4096u;
-    }
-    double num_wins = (double)nfft / (double)win_cap;
-    if (num_wins < 1.0) num_wins = 1.0;
-    double win_pen = (num_wins <= 1.0) ? 1.0 : (1.0 + 0.14 * log2(num_wins));
-    /* Account for per-window grid zero/flush & fragmentation when num_wins grows large */
-    double win_flush_cost = (num_wins > 1.0) ? (n_exec * B * num_wins * (double)win_cap * 0.18 * (prec_bytes / 8.0)) : 0.0;
-    double spread_cost = n_exec * B * (double)M * (double)w * (0.55 * fp64_alu_mult) * win_pen + win_flush_cost;
+    double spread_alu = (prec == VK_PREC_FLOAT && dev_cfg->has_atomic_f32) || (prec == VK_PREC_DOUBLE && dev_cfg->has_atomic_f64) ? 0.65 : 1.0;
+    double spread_cost = n_exec * B * (double)M * (double)w * (0.45 * fp64_alu_mult * spread_alu);
 
-    double phase_beta = (prec == VK_PREC_DF) ? 2.2 : ((prec == VK_PREC_DOUBLE) ? (1.2 * fp64_alu_mult) : 0.75);
+    double phase_beta = (prec == VK_PREC_DF) ? 1.8 : ((prec == VK_PREC_DOUBLE) ? (1.0 * fp64_alu_mult) : 0.65);
     double phase_cost = n_factors * B * (double)M * phase_beta;
-    double pre_cost = n_factors * ((double)M * (2.0 + 0.5 * num_wins) + num_wins * 32.0);
+    /* Splitting across multiple chunks repeats set_points and subgrid source construction */
+    double chunk_pre_cost = n_chunks * n_factors * ((double)M * (prec == VK_PREC_DOUBLE ? 6.0 : 2.5) + 4000.0);
+    /* Periodogram Levinson/IHS solve touches B * nout frequencies */
+    double solve_cost = (is_ihs ? 0.08 : 0.22 * (double)degree) * B * (double)nout * (prec_bytes / 8.0) * fp64_alu_mult;
 
     int slot_div = (num_slots > 0) ? num_slots : 1;
     if (slot_div > 4) slot_div = 4;
     double cus_per_slot = (double)dev_cfg->max_compute_units / (double)slot_div;
     if (cus_per_slot < 4.0) cus_per_slot = 4.0;
-    double eff_bs = B * (is_ihs ? 1.0 : 1.5);
+    double eff_bs = B_chk * (is_ihs ? 1.0 : 1.5);
     double occ_pen = 1.0;
-    if (dev_cfg->is_gpu && eff_bs < cus_per_slot) {
-        occ_pen = 1.0 + 0.45 * ((cus_per_slot - eff_bs) / cus_per_slot);
+    if (dev_cfg->is_gpu && B > 1.0 && eff_bs < cus_per_slot) {
+        occ_pen = 1.0 + 0.12 * ((cus_per_slot - eff_bs) / cus_per_slot);
     }
 
-    double launch_overhead = n_exec * 400.0;
-    return (fft_cost + spread_cost + phase_cost + launch_overhead) * occ_pen + pre_cost;
+    double launch_overhead = n_exec * n_chunks * 500.0;
+    return (fft_cost + spread_cost + phase_cost + solve_cost + launch_overhead) * occ_pen + chunk_pre_cost;
 }
 
-static inline VkGpuPlanChoice vk_choose_gpu_periodogram_plan(int Nf, int M, int degree, bool is_ihs, bool has_cond, VkPswfMode mode, VkPrecKind prec,
-                                                             const VkDeviceFftConfig* dev_cfg, int num_slots, double fp64_to_fp32_ratio) {
+static inline size_t vk_estimate_flat_plan_bytes(VkPrecKind prec, int N_block, int M, int w, size_t max_bs) {
+    size_t cbytes = vk_complex_bytes_for(prec);
+    size_t sbytes = vk_scalar_bytes_for(prec);
+    size_t nfft = (size_t)(2 * N_block);
+    size_t fft_bytes = max_bs * nfft * cbytes;
+    size_t part_cap = ((size_t)8u << 20);
+    size_t part_bytes = (fft_bytes < part_cap) ? fft_bytes : part_cap;
+    size_t bkt_bytes = 2u * (size_t)M * (8u + cbytes + (size_t)w * sbytes) + (nfft / 64u) * 8u;
+    return fft_bytes + part_bytes + bkt_bytes + (size_t)w * 256u * sbytes;
+}
+
+static inline bool vk_evaluate_flat_memory(int Nf, int M, int degree, bool has_cond, VkPswfMode mode, VkPrecKind prec, int N_w, int N_y,
+                                           const VkDeviceFftConfig* dev_cfg, size_t slot_budget, size_t* out_req_bytes) {
+    int nout_w = vk_nufft1_nout(N_w, mode);
+    int nout_y = vk_nufft1_nout(N_y, mode);
+    size_t cbytes = vk_complex_bytes_for(prec);
+    size_t sbytes = vk_scalar_bytes_for(prec);
+    size_t obytes = vk_dev_out_bytes_for(prec);
+    size_t rbytes = vk_solve_real_bytes_for(prec);
+    size_t max_alloc = vk_device_safe_max_alloc_bytes(dev_cfg);
+    size_t cap_lim = (slot_budget < max_alloc) ? slot_budget : max_alloc;
+
+    size_t in_bytes = (size_t)M * sbytes * 3u + 192u;
+    size_t src_bytes = 2u * (size_t)M * cbytes;
+    size_t trig_bytes = ((size_t)nout_w + (size_t)nout_y) * cbytes;
+    size_t out_bytes = (size_t)Nf * obytes;
+    size_t cond_bytes = has_cond ? out_bytes : 0u;
+    size_t items_pad = ((size_t)Nf + 63u) & ~(size_t)63u;
+    size_t scr_bytes = (degree >= 6) ? (2u * (size_t)(2 * degree - 1) * items_pad * rbytes) : 0u;
+
+    int w = vk_kernel_width_for(prec, mode);
+    size_t max_bs_w = (N_w == N_y) ? 2u : 1u;
+    size_t plan_w = vk_estimate_flat_plan_bytes(prec, N_w, M, w, max_bs_w);
+    size_t plan_y = (N_w == N_y) ? 0u : vk_estimate_flat_plan_bytes(prec, N_y, M, w, 1u);
+
+    size_t req = in_bytes + src_bytes + trig_bytes + out_bytes + cond_bytes + scr_bytes + plan_w + plan_y;
+    if (out_req_bytes) *out_req_bytes = req;
+    if (trig_bytes > cap_lim || scr_bytes > cap_lim) return false;
+    return req <= slot_budget;
+}
+
+static inline double vk_eval_gpu_flat_cost(int Nf, int M, int degree, VkPswfMode mode, VkPrecKind prec, int N_w, int N_y, const VkDeviceFftConfig* dev_cfg,
+                                           double fp64_to_fp32_ratio) {
+    int w = vk_kernel_width_for(prec, mode);
+    int nfft_w = 2 * N_w;
+    int nfft_y = 2 * N_y;
+    int log_w = 0, log_y = 0;
+    while ((1 << log_w) < nfft_w) ++log_w;
+    while ((1 << log_y) < nfft_y) ++log_y;
+
+    double prec_bytes = (double)vk_complex_bytes_for(prec);
+    double fp64_alu_mult = vk_eval_fp64_alu_mult(prec, fp64_to_fp32_ratio);
+    double mw = vk_eval_fft_pass_mult(dev_cfg, prec, (size_t)nfft_w);
+    double my = vk_eval_fft_pass_mult(dev_cfg, prec, (size_t)nfft_y);
+
+    double l2_bytes = (double)vk_device_effective_l2_bytes(dev_cfg);
+    double fft_w_bytes = (double)nfft_w * prec_bytes;
+    double trig_bytes = (double)(vk_nufft1_nout(N_w, mode) + vk_nufft1_nout(N_y, mode)) * prec_bytes;
+    double l2_spill = (l2_bytes > 0.0) ? (fft_w_bytes / l2_bytes) : 1.0;
+    double trig_spill = (l2_bytes > 0.0) ? (trig_bytes / l2_bytes) : 1.0;
+    double dram_mult = (l2_spill > 1.0) ? (1.0 + 1.2 * fmin(6.0, l2_spill - 1.0)) : 1.0;
+    double solve_spill = (trig_spill > 1.0) ? (1.5 + 1.4 * fmin(6.0, trig_spill - 1.0)) : 1.5;
+
+    double fft_cost = ((double)nfft_w * (0.045 + 0.008 * (double)log_w) * mw + (double)nfft_y * (0.045 + 0.008 * (double)log_y) * my) * dram_mult *
+                      (prec_bytes / 8.0) * fp64_alu_mult;
+    double spread_alu = (prec == VK_PREC_FLOAT && dev_cfg->has_atomic_f32) || (prec == VK_PREC_DOUBLE && dev_cfg->has_atomic_f64) ? 0.65 : 1.0;
+    double n_set = (N_w == N_y) ? 1.0 : 2.0;
+    double spread_cost = 2.0 * (double)M * (double)w * (0.45 * fp64_alu_mult * spread_alu) * dram_mult;
+    double phase_beta = (prec == VK_PREC_DF) ? 1.8 : ((prec == VK_PREC_DOUBLE) ? (1.0 * fp64_alu_mult) : 0.65);
+    double phase_cost = n_set * (double)M * phase_beta;
+    double pre_cost = n_set * ((double)M * (prec == VK_PREC_DOUBLE ? 6.0 : 2.5) + 4000.0);
+    double solve_cost = 0.22 * (double)degree * (double)Nf * solve_spill * (prec_bytes / 8.0) * fp64_alu_mult;
+    return fft_cost + spread_cost + phase_cost + solve_cost + pre_cost + 1000.0;
+}
+
+static inline VkGpuPlanChoice vk_choose_gpu_periodogram_plan_ex(int Nf, int M, int degree, bool is_ihs, bool has_cond, VkPswfMode mode, VkPrecKind prec,
+                                                                const VkDeviceFftConfig* dev_cfg, int num_slots, double fp64_to_fp32_ratio, double f0,
+                                                                double df) {
     VkGpuPlanChoice out = {0};
     out.mode = mode;
     out.w = vk_kernel_width_for(prec, mode);
     out.slot_budget_bytes = vk_device_per_stream_mem_budget(dev_cfg, (size_t)(num_slots > 0 ? num_slots : 1));
 
+    int max_blk_limit = (prec == VK_PREC_HALF || prec == VK_PREC_FLOAT) ? (1 << 23) : (1 << 22);
     int forced = vk_env_int_or("TLS_VK_BLOCK_SIZE", 0);
     int best_block = 512;
+    double best_cost = 0.0;
     VkChunkMemoryFit best_fit = {0};
     bool found_any = false;
 
-    if (forced >= 512 && forced <= 131072 && (forced & (forced - 1)) == 0) {
+    if (forced >= 512 && forced <= max_blk_limit && (forced & (forced - 1)) == 0) {
         best_block = forced;
         best_fit = vk_evaluate_chunk_memory(Nf, M, degree, is_ihs, has_cond, mode, prec, best_block, dev_cfg, out.slot_budget_bytes);
         found_any = best_fit.fits;
+        best_cost = vk_eval_gpu_block_cost(Nf, M, degree, is_ihs, mode, prec, best_block, best_fit.B_chunk, dev_cfg, num_slots, fp64_to_fp32_ratio);
     } else {
         int max_cand = 512;
-        while (max_cand < 131072 && vk_nufft1_nout(max_cand, mode) < Nf) max_cand <<= 1;
-        double best_cost = 0.0;
+        while (max_cand < max_blk_limit && vk_nufft1_nout(max_cand, mode) < Nf) max_cand <<= 1;
         for (int cand = 512; cand <= max_cand; cand <<= 1) {
             VkChunkMemoryFit fit = vk_evaluate_chunk_memory(Nf, M, degree, is_ihs, has_cond, mode, prec, cand, dev_cfg, out.slot_budget_bytes);
             if (!fit.fits) {
@@ -285,7 +368,7 @@ static inline VkGpuPlanChoice vk_choose_gpu_periodogram_plan(int Nf, int M, int 
                 }
                 continue;
             }
-            double c = vk_eval_gpu_block_cost(Nf, M, degree, is_ihs, mode, prec, cand, dev_cfg, num_slots, fp64_to_fp32_ratio);
+            double c = vk_eval_gpu_block_cost(Nf, M, degree, is_ihs, mode, prec, cand, fit.B_chunk, dev_cfg, num_slots, fp64_to_fp32_ratio);
             if (!found_any || c < best_cost) {
                 found_any = true;
                 best_cost = c;
@@ -304,7 +387,50 @@ static inline VkGpuPlanChoice vk_choose_gpu_periodogram_plan(int Nf, int M, int 
     out.plan_max_bs = best_fit.plan_max_bs > 0 ? best_fit.plan_max_bs : 2u;
     out.required_min_bytes = best_fit.fixed_plus_plan + best_fit.bytes_per_blk;
     out.fits_budget = found_any;
+
+    /* Alternative single-grid ("flat dual-NUFFT") path for multi-harmonic FastChi2 when f0 = m0 * df */
+    int env_flat = vk_env_int_or("TLS_VK_FLAT", -1);
+    if (forced == 0 && env_flat != 0 && !is_ihs && degree >= 2 && prec != VK_PREC_HALF && df > 0.0 && f0 >= 0.0) {
+        double ratio = f0 / df;
+        double m0_d = round(ratio);
+        if (m0_d >= 0.0 && m0_d <= 1e8 && fabs(ratio - m0_d) <= 1e-8 * fmax(1.0, fabs(m0_d))) {
+            int m0 = (int)m0_d;
+            uint64_t kmax_w = (uint64_t)(2 * degree) * ((uint64_t)m0 + (uint64_t)(Nf - 1));
+            uint64_t kmax_y = (uint64_t)degree * ((uint64_t)m0 + (uint64_t)(Nf - 1));
+            int n_w = 512;
+            while (n_w <= max_blk_limit && (uint64_t)vk_nufft1_nout(n_w, mode) <= kmax_w) n_w <<= 1;
+            int n_y = 512;
+            while (n_y <= max_blk_limit && (uint64_t)vk_nufft1_nout(n_y, mode) <= kmax_y) n_y <<= 1;
+            if (n_w <= max_blk_limit && n_y <= max_blk_limit) {
+                size_t flat_req = 0u;
+                if (vk_evaluate_flat_memory(Nf, M, degree, has_cond, mode, prec, n_w, n_y, dev_cfg, out.slot_budget_bytes, &flat_req)) {
+                    double fc = vk_eval_gpu_flat_cost(Nf, M, degree, mode, prec, n_w, n_y, dev_cfg, fp64_to_fp32_ratio);
+                    if (env_flat == 1 || !out.fits_budget || fc < best_cost) {
+                        out.use_flat = true;
+                        out.flat_N_w = n_w;
+                        out.flat_N_y = n_y;
+                        out.flat_nout_w = vk_nufft1_nout(n_w, mode);
+                        out.flat_nout_y = vk_nufft1_nout(n_y, mode);
+                        out.flat_m0 = m0;
+                        out.N_block = n_w;
+                        out.nfft = 2 * n_w;
+                        out.nout = out.flat_nout_w;
+                        out.B_total = 1;
+                        out.B_chunk = 1;
+                        out.plan_max_bs = (n_w == n_y) ? 2u : 1u;
+                        out.required_min_bytes = flat_req;
+                        out.fits_budget = true;
+                    }
+                }
+            }
+        }
+    }
     return out;
+}
+
+static inline VkGpuPlanChoice vk_choose_gpu_periodogram_plan(int Nf, int M, int degree, bool is_ihs, bool has_cond, VkPswfMode mode, VkPrecKind prec,
+                                                             const VkDeviceFftConfig* dev_cfg, int num_slots, double fp64_to_fp32_ratio) {
+    return vk_choose_gpu_periodogram_plan_ex(Nf, M, degree, is_ihs, has_cond, mode, prec, dev_cfg, num_slots, fp64_to_fp32_ratio, 0.0, 0.0);
 }
 
 #endif /* TLS_VK_PLANNER_H */

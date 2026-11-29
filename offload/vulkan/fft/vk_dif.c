@@ -217,59 +217,27 @@ static bool record_pass0_stage(const VkDifFftPlan* plan, VkCmdBatch* batch, int 
     }
 }
 
-static int multistage_factors(int logN, int stages[4]) {
-    switch (logN) {
-        case 10:
-            stages[0] = 4;
-            stages[1] = 3;
-            stages[2] = 3;
-            return 3;
-        case 11:
-            stages[0] = 4;
-            stages[1] = 4;
-            stages[2] = 3;
-            return 3;
-        case 12:
-            stages[0] = 4;
-            stages[1] = 4;
-            stages[2] = 4;
-            return 3;
-        case 13:
-            stages[0] = 5;
-            stages[1] = 4;
-            stages[2] = 4;
-            return 3;
-        case 14:
-            stages[0] = 5;
-            stages[1] = 5;
-            stages[2] = 4;
-            return 3;
-        case 15:
-            stages[0] = 5;
-            stages[1] = 5;
-            stages[2] = 5;
-            return 3;
-        case 16:
-            stages[0] = 4;
-            stages[1] = 4;
-            stages[2] = 4;
-            stages[3] = 4;
-            return 4;
-        case 17:
-            stages[0] = 5;
-            stages[1] = 4;
-            stages[2] = 4;
-            stages[3] = 4;
-            return 4;
-        case 18:
-            stages[0] = 5;
-            stages[1] = 5;
-            stages[2] = 4;
-            stages[3] = 4;
-            return 4;
-        default:
-            return 0;
+static int multistage_factors(int logN, int stages[6]) {
+    if (logN < 10 || logN > 24) return 0;
+    int n = 0;
+    int rem = logN;
+    while (rem > 0) {
+        int r = (rem >= 5 && rem != 6 && rem != 7 && rem != 8) ? 5 : ((rem >= 4 && rem != 5 && rem != 6) ? 4 : 3);
+        if (rem <= 5) {
+            r = rem;
+        } else if (rem == 6) {
+            r = 3;
+        } else if (rem == 7) {
+            r = 4;
+        } else if (rem == 8) {
+            r = 4;
+        } else if (rem == 9) {
+            r = 5;
+        }
+        stages[n++] = r;
+        rem -= r;
     }
+    return n;
 }
 
 typedef struct SpTuneCtx {
@@ -372,7 +340,7 @@ static bool resolve_sp_for(VkDifFftPlan* plan, int logN, bool apply_override, bo
 
 bool vk_dif_plan_init(VkDifFftPlan* plan, VkDeviceContext* ctx, VkPrecKind prec, int sign, int logN, size_t max_bs, const VkFftLaunchConfig* cfg_in) {
     memset(plan, 0, sizeof(*plan));
-    if (!ctx || logN < 10 || logN > 18 || (sign != 1 && sign != -1)) return false;
+    if (!ctx || logN < 10 || logN > 24 || (sign != 1 && sign != -1)) return false;
 
     plan->ctx = ctx;
     plan->prec = prec;
@@ -491,6 +459,56 @@ bool vk_dif_plan_init(VkDifFftPlan* plan, VkDeviceContext* ctx, VkPrecKind prec,
             }
             return true;
         }
+
+        /* Try ThreePass: factor logN = log_n1 + log_n2 + log_n3 with log_n1, log_n2 in {3,4,5} and SinglePass log_n3 */
+        static const int kPairs[9][2] = {{4, 4}, {5, 4}, {4, 5}, {5, 5}, {4, 3}, {3, 4}, {5, 3}, {3, 5}, {3, 3}};
+        int best3_n1 = 0, best3_n2 = 0;
+        VkDifCandidate best3_c = {0};
+        bool best3_hit = false;
+        for (int pi = 0; pi < 9; ++pi) {
+            int ln1 = kPairs[pi][0];
+            int ln2 = kPairs[pi][1];
+            int ln3 = logN - ln1 - ln2;
+            if (ln3 < 10 || ln3 > 14) continue;
+            VkDifCandidate c;
+            bool h = false;
+            if (resolve_sp_for(plan, ln3, false, allow_cache, force_tune, &c, &h)) {
+                best3_n1 = ln1;
+                best3_n2 = ln2;
+                best3_c = c;
+                best3_hit = h;
+                break;
+            }
+        }
+        if (best3_n1 > 0) {
+            plan->exec_mode = VK_PLAN_THREE_PASS;
+            plan->log_n1 = best3_n1;
+            plan->log_n2 = best3_n2;
+            plan->log_n3 = logN - best3_n1 - best3_n2;
+            plan->sp_cand = best3_c;
+            plan->cache_hit = best3_hit;
+            snprintf(plan->variant_name, sizeof(plan->variant_name), "3p_r%d_r%d_%s", best3_n1, best3_n2, best3_c.variant_id);
+
+            size_t fft_bytes = plan->N * plan->complex_bytes;
+            size_t l2_chunk =
+                (plan->launch_cfg.l2_chunk_bytes > 0)
+                    ? plan->launch_cfg.l2_chunk_bytes
+                    : vk_device_compute_l2_chunk_bytes(dcfg, fft_bytes, (size_t)1u << (best3_n1 + best3_n2), plan->is_compute_heavy,
+                                                       plan->launch_cfg.l2_budget_num, plan->launch_cfg.l2_budget_den, plan->launch_cfg.min_waves_per_cu);
+            size_t cbs = l2_chunk / fft_bytes;
+            if (cbs < 1u) cbs = 1u;
+            if (max_bs > 0 && cbs > max_bs) cbs = max_bs;
+            if (plan->packed_batch == 2u && cbs > 1u && (cbs & 1u)) --cbs;
+            if (plan->packed_batch == 2u && cbs == 1u && max_bs >= 2u) cbs = 2u;
+            plan->chunk_bs = cbs;
+            if (!vk_buf_create(ctx, cbs * fft_bytes, VK_MEM_DEVICE_LOCAL, &plan->scratch) ||
+                !vk_buf_create(ctx, cbs * fft_bytes, VK_MEM_DEVICE_LOCAL, &plan->scratch2)) {
+                vk_buf_destroy(&plan->scratch);
+                vk_buf_destroy(&plan->scratch2);
+                return false;
+            }
+            return true;
+        }
     }
 
     /* Fallback: MultiStageGlobal (zero-SMEM, CPU/llvmpipe) */
@@ -509,8 +527,41 @@ bool vk_dif_plan_init(VkDifFftPlan* plan, VkDeviceContext* ctx, VkPrecKind prec,
 void vk_dif_plan_destroy(VkDifFftPlan* plan) {
     if (!plan) return;
     vk_buf_destroy(&plan->scratch);
+    vk_buf_destroy(&plan->scratch2);
     if (plan->has_bitrev) vk_bitrev_destroy(&plan->bitrev);
     memset(plan, 0, sizeof(*plan));
+}
+
+static bool record_staged_sp_passes(VkDifFftPlan* plan, VkCmdBatch* batch, VkBufferSlice in_buf, VkBufferSlice out_buf, size_t bs, uint32_t in_offset_elems,
+                                    uint32_t out_offset_elems, size_t out_stride_elems, const VkFftCompactParams* ep, size_t chunk_bs_override) {
+    size_t eff_chunk = (chunk_bs_override > 0 && chunk_bs_override < plan->chunk_bs) ? chunk_bs_override : plan->chunk_bs;
+    if (eff_chunk == 0) eff_chunk = 1;
+    VkBufferSlice scr1 = vk_buf_slice(&plan->scratch, 0, VK_WHOLE_SIZE);
+    const bool is_three = (plan->exec_mode == VK_PLAN_THREE_PASS);
+    VkBufferSlice scr2 = is_three ? vk_buf_slice(&plan->scratch2, 0, VK_WHOLE_SIZE) : scr1;
+    size_t n1 = (size_t)1u << plan->log_n1;
+    size_t n12 = is_three ? ((size_t)1u << (plan->log_n1 + plan->log_n2)) : n1;
+
+    size_t done = 0;
+    while (done < bs) {
+        size_t cur = (bs - done < eff_chunk) ? (bs - done) : eff_chunk;
+        uint32_t c_in_off = in_offset_elems + (uint32_t)(done * plan->N);
+        uint32_t c_out_off = out_offset_elems + (uint32_t)(done * out_stride_elems);
+        if (is_three) {
+            if (!record_pass0_stage(plan, batch, plan->log_n1, plan->log_n2 + plan->log_n3, in_buf, scr1, cur, c_in_off, 0u)) return false;
+            vk_batch_barrier_c2c(batch);
+            if (!record_pass0_stage(plan, batch, plan->log_n2, plan->log_n3, scr1, scr2, cur * n1, 0u, 0u)) return false;
+            vk_batch_barrier_c2c(batch);
+            if (!record_sp_cand(plan, batch, &plan->sp_cand, scr2, out_buf, cur * n12, 0u, c_out_off, ep)) return false;
+        } else {
+            if (!record_pass0_stage(plan, batch, plan->log_n1, plan->log_n2, in_buf, scr1, cur, c_in_off, 0u)) return false;
+            vk_batch_barrier_c2c(batch);
+            if (!record_sp_cand(plan, batch, &plan->sp_cand, scr1, out_buf, cur * n1, 0u, c_out_off, ep)) return false;
+        }
+        done += cur;
+        if (done < bs) vk_batch_barrier_c2c(batch);
+    }
+    return true;
 }
 
 bool vk_dif_record_execute_raw(VkDifFftPlan* plan, VkCmdBatch* batch, VkBufferSlice in_buf, VkBufferSlice out_buf, size_t bs, uint32_t in_offset_elems,
@@ -526,7 +577,7 @@ bool vk_dif_record_execute_raw(VkDifFftPlan* plan, VkCmdBatch* batch, VkBufferSl
     if (eff_chunk == 0) eff_chunk = 1;
 
     if (plan->exec_mode == VK_PLAN_MULTISTAGE_GLOBAL) {
-        int stages[4] = {0};
+        int stages[6] = {0};
         int nstages = multistage_factors(plan->logN, stages);
         if (nstages == 0) return false;
         size_t done = 0;
@@ -553,25 +604,7 @@ bool vk_dif_record_execute_raw(VkDifFftPlan* plan, VkCmdBatch* batch, VkBufferSl
         return true;
     }
 
-    /* TwoPass */
-    size_t n1 = (size_t)1u << plan->log_n1;
-    VkBufferSlice scr = vk_buf_slice(&plan->scratch, 0, VK_WHOLE_SIZE);
-    size_t done = 0;
-    while (done < bs) {
-        size_t cur = (bs - done < eff_chunk) ? (bs - done) : eff_chunk;
-        uint32_t c_in_off = in_offset_elems + (uint32_t)(done * plan->N);
-        uint32_t c_out_off = out_offset_elems + (uint32_t)(done * plan->N);
-        if (!record_pass0_stage(plan, batch, plan->log_n1, plan->log_n2, in_buf, scr, cur, c_in_off, 0u)) {
-            return false;
-        }
-        vk_batch_barrier_c2c(batch);
-        if (!record_sp_cand(plan, batch, &plan->sp_cand, scr, out_buf, cur * n1, 0u, c_out_off, &ep)) {
-            return false;
-        }
-        done += cur;
-        if (done < bs) vk_batch_barrier_c2c(batch);
-    }
-    return true;
+    return record_staged_sp_passes(plan, batch, in_buf, out_buf, bs, in_offset_elems, out_offset_elems, plan->N, &ep, chunk_bs_override);
 }
 
 bool vk_dif_record_execute_raw_compact(VkDifFftPlan* plan, VkCmdBatch* batch, VkBufferSlice in_buf, VkBufferSlice out_buf, size_t bs, uint32_t in_offset_elems,
@@ -585,29 +618,10 @@ bool vk_dif_record_execute_raw_compact(VkDifFftPlan* plan, VkCmdBatch* batch, Vk
         return record_sp_cand(plan, batch, &plan->sp_cand, in_buf, out_buf, bs, in_offset_elems, out_offset_elems, &ep);
     }
 
-    size_t eff_chunk = (chunk_bs_override > 0 && chunk_bs_override < plan->chunk_bs) ? chunk_bs_override : plan->chunk_bs;
-    if (eff_chunk == 0) eff_chunk = 1;
-    size_t n1 = (size_t)1u << plan->log_n1;
     size_t full_nout = (compact_mode == 1) ? (plan->N >> 1) : ((plan->N >> 2) * 3u);
-    VkFftCompactParams ep = {compact_mode, plan->log_n1, d_slot_deconv, apply_deconv};
-    VkBufferSlice scr = vk_buf_slice(&plan->scratch, 0, VK_WHOLE_SIZE);
-
-    size_t done = 0;
-    while (done < bs) {
-        size_t cur = (bs - done < eff_chunk) ? (bs - done) : eff_chunk;
-        uint32_t c_in_off = in_offset_elems + (uint32_t)(done * plan->N);
-        uint32_t c_out_off = out_offset_elems + (uint32_t)(done * full_nout);
-        if (!record_pass0_stage(plan, batch, plan->log_n1, plan->log_n2, in_buf, scr, cur, c_in_off, 0u)) {
-            return false;
-        }
-        vk_batch_barrier_c2c(batch);
-        if (!record_sp_cand(plan, batch, &plan->sp_cand, scr, out_buf, cur * n1, 0u, c_out_off, &ep)) {
-            return false;
-        }
-        done += cur;
-        if (done < bs) vk_batch_barrier_c2c(batch);
-    }
-    return true;
+    int log_n1_total = (plan->exec_mode == VK_PLAN_THREE_PASS) ? (plan->log_n1 + plan->log_n2) : plan->log_n1;
+    VkFftCompactParams ep = {compact_mode, log_n1_total, d_slot_deconv, apply_deconv};
+    return record_staged_sp_passes(plan, batch, in_buf, out_buf, bs, in_offset_elems, out_offset_elems, full_nout, &ep, chunk_bs_override);
 }
 
 bool vk_dif_record_bit_reverse(VkDifFftPlan* plan, VkCmdBatch* batch, VkBufferSlice src, VkBufferSlice dst, size_t bs, uint32_t batch_offset) {

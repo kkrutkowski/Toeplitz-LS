@@ -309,19 +309,19 @@ void vk_batch_barrier_t2c(VkCmdBatch* b) {
 }
 
 void vk_batch_barrier_c2c(VkCmdBatch* b) {
-    emit_mem_barrier(b->cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                     VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    emit_mem_barrier(b->cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 }
 
 void vk_batch_barrier_tc2c(VkCmdBatch* b) {
-    emit_mem_barrier(b->cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+    emit_mem_barrier(b->cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
                      VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                      VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 }
 
 void vk_batch_barrier_c2t(VkCmdBatch* b) {
-    emit_mem_barrier(b->cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                     VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+    emit_mem_barrier(b->cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
 }
 
 void vk_batch_barrier_t2t(VkCmdBatch* b) {
@@ -329,9 +329,18 @@ void vk_batch_barrier_t2t(VkCmdBatch* b) {
                      VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
 }
 
-bool vk_batch_dispatch(VkCmdBatch* b, const VkCompiledPipeline* pipe, const VkBufferSlice* bindings, uint32_t num_bindings, const void* push_data,
-                       uint32_t push_bytes, uint32_t gx, uint32_t gy, uint32_t gz) {
-    if (!pipe || gx == 0 || gy == 0 || gz == 0) return true;
+void vk_batch_barrier_c2i(VkCmdBatch* b) {
+    emit_mem_barrier(b->cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                     VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+}
+
+void vk_batch_barrier_t2i(VkCmdBatch* b) {
+    emit_mem_barrier(b->cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                     VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+}
+
+static bool batch_prepare_dispatch(VkCmdBatch* b, const VkCompiledPipeline* pipe, const VkBufferSlice* bindings, uint32_t num_bindings, const void* push_data,
+                                   uint32_t push_bytes) {
     const bool use_push = (b->ctx->pfn_push_desc != nullptr);
     if (!use_push && b->ds_used >= b->ds_cap) {
         if (!vk_batch_submit_and_wait(b)) return false;
@@ -386,7 +395,22 @@ bool vk_batch_dispatch(VkCmdBatch* b, const VkCompiledPipeline* pipe, const VkBu
     if (push_data && push_bytes > 0) {
         vkCmdPushConstants(b->cmd_buf, pipe->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_bytes, push_data);
     }
+    return true;
+}
+
+bool vk_batch_dispatch(VkCmdBatch* b, const VkCompiledPipeline* pipe, const VkBufferSlice* bindings, uint32_t num_bindings, const void* push_data,
+                       uint32_t push_bytes, uint32_t gx, uint32_t gy, uint32_t gz) {
+    if (!pipe || gx == 0 || gy == 0 || gz == 0) return true;
+    if (!batch_prepare_dispatch(b, pipe, bindings, num_bindings, push_data, push_bytes)) return false;
     vkCmdDispatch(b->cmd_buf, gx, gy, gz);
+    return true;
+}
+
+bool vk_batch_dispatch_indirect(VkCmdBatch* b, const VkCompiledPipeline* pipe, const VkBufferSlice* bindings, uint32_t num_bindings, const void* push_data,
+                                uint32_t push_bytes, VkBufferSlice indirect_buf, VkDeviceSize indirect_offset) {
+    if (!pipe || !vk_slice_valid(indirect_buf)) return false;
+    if (!batch_prepare_dispatch(b, pipe, bindings, num_bindings, push_data, push_bytes)) return false;
+    vkCmdDispatchIndirect(b->cmd_buf, indirect_buf.buffer, indirect_buf.offset + indirect_offset);
     return true;
 }
 
@@ -549,10 +573,21 @@ static VkDeviceContext* create_vk_context(int device_id, char* err_out, size_t e
             exts[nexts++] = VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME;
         }
         sg_ctrl.subgroupSizeControl = VK_TRUE;
-        sg_ctrl.computeFullSubgroups = VK_TRUE;
+        sg_ctrl.computeFullSubgroups = ctx->cfg.disable_full_subgroups ? VK_FALSE : VK_TRUE;
         *tail = &sg_ctrl;
         tail = &sg_ctrl.pNext;
     }
+#ifdef VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME
+    VkPhysicalDeviceShaderAtomicFloatFeaturesEXT af_feat = {0};
+    af_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT;
+    if ((ctx->cfg.has_atomic_f32 || ctx->cfg.has_atomic_f64) && has_dev_ext(ctx->desc.phys_dev, VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME)) {
+        exts[nexts++] = VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME;
+        af_feat.shaderBufferFloat32AtomicAdd = ctx->cfg.has_atomic_f32 ? VK_TRUE : VK_FALSE;
+        af_feat.shaderBufferFloat64AtomicAdd = ctx->cfg.has_atomic_f64 ? VK_TRUE : VK_FALSE;
+        *tail = &af_feat;
+        tail = &af_feat.pNext;
+    }
+#endif
     if (ctx->cfg.has_push_descriptor) {
         exts[nexts++] = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
     }
@@ -839,7 +874,9 @@ const VkCompiledPipeline* vk_ctx_get_pipeline(VkDeviceContext* ctx, VkShaderId s
     stage.pSpecializationInfo = (ns > 0) ? &spec_info : nullptr;
     if (required_subgroup_size > 0 && ctx->cfg.has_subgroup_size_control && vk_device_supports_sg_size(&ctx->cfg, required_subgroup_size)) {
         stage.pNext = &req_sg;
-        stage.flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+        if (!ctx->cfg.disable_full_subgroups) {
+            stage.flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+        }
     }
 
     VkComputePipelineCreateInfo cpci = {0};

@@ -101,8 +101,12 @@ void vk_batch_barrier_c2c(VkCmdBatch* b);
 void vk_batch_barrier_tc2c(VkCmdBatch* b);
 void vk_batch_barrier_c2t(VkCmdBatch* b);
 void vk_batch_barrier_t2t(VkCmdBatch* b);
+void vk_batch_barrier_c2i(VkCmdBatch* b);
+void vk_batch_barrier_t2i(VkCmdBatch* b);
 bool vk_batch_dispatch(VkCmdBatch* b, const VkCompiledPipeline* pipe, const VkBufferSlice* bindings, uint32_t num_bindings, const void* push_data,
                        uint32_t push_bytes, uint32_t gx, uint32_t gy, uint32_t gz);
+bool vk_batch_dispatch_indirect(VkCmdBatch* b, const VkCompiledPipeline* pipe, const VkBufferSlice* bindings, uint32_t num_bindings, const void* push_data,
+                                uint32_t push_bytes, VkBufferSlice indirect_buf, VkDeviceSize indirect_offset);
 bool vk_batch_submit_and_wait(VkCmdBatch* b);
 bool vk_batch_upload_sync(VkCmdBatch* b, const void* host_src, VkBufferSlice dev_dst, size_t bytes);
 bool vk_batch_download_sync(VkCmdBatch* b, VkBufferSlice dev_src, void* host_dst, size_t bytes);

@@ -2,7 +2,8 @@
 #define TLS_VK_DIF_H
 
 /* Plain C23 Quadruple-Precision Vulkan DIF (Sande-Tukey) Radix-2 FFT Engine.
- * Supports logN = 10..18, Sign = +1/-1, SinglePass / TwoPass / MultiStageGlobal,
+ * Supports logN = 10..24 (10..23 wide df/d), Sign = +1/-1,
+ * SinglePass / TwoPass / ThreePass / MultiStageGlobal,
  * fused compact-slot + deconvolution epilogue, and persistent autotuning. */
 
 #include <stddef.h>
@@ -56,9 +57,11 @@ typedef struct VkDifFftPlan {
     char variant_name[64];
     int log_n1;
     int log_n2;
+    int log_n3;
     size_t pass0_wg;
     size_t chunk_bs;
     VkBufferAlloc scratch;
+    VkBufferAlloc scratch2;
 
     size_t effective_sg_size;
     bool df_use_veltkamp;
