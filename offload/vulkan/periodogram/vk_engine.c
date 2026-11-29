@@ -1,4 +1,7 @@
 /* Plain C23 Multi-Stream Vulkan Periodogram Engine (FastChi2 & IHS). */
+#if !defined(_WIN32) && !defined(_REENTRANT)
+#    define _REENTRANT 1
+#endif
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>

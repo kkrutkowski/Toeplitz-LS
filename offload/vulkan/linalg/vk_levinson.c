@@ -1,4 +1,7 @@
 /* Plain C23 Vulkan Fused GLS (d=1), Levinson-Durbin (d>=2), and IHS Solver Recorders. */
+#if !defined(_WIN32) && !defined(_REENTRANT)
+#    define _REENTRANT 1
+#endif
 #include "common/math.h"
 #include "linalg/vk_levinson.h"
 

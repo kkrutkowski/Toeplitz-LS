@@ -54,7 +54,8 @@ static inline VkCybenkoModel vk_init_cybenko_model(int d, double neff_w) {
     m.mean_S = 2.0 * d_dbl;
     m.k_eff = (m.mean_S * m.mean_S) / m.var_S;
     m.theta_eff = m.var_S / m.mean_S;
-#if !defined(_WIN32) && (defined(_GNU_SOURCE) || defined(_DEFAULT_SOURCE) || defined(__APPLE__) || (defined(_XOPEN_SOURCE) && _XOPEN_SOURCE >= 500))
+#if !defined(_WIN32) && \
+    (defined(_REENTRANT) || defined(_GNU_SOURCE) || defined(_DEFAULT_SOURCE) || defined(__APPLE__) || (defined(_XOPEN_SOURCE) && _XOPEN_SOURCE >= 500))
     int lgamma_sign = 0;
     m.lgamma_k = lgamma_r(m.k_eff, &lgamma_sign);
 #else
