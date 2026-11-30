@@ -35,35 +35,28 @@ static inline float vk_u32_to_f32(uint32_t u) {
 }
 
 static inline uint16_t vk_f32_to_f16_bits(float f) {
-#if defined(__FLT16_MAX__) && !defined(_MSC_VER)
-    _Float16 h = (_Float16)f;
-    uint16_t bits;
-    memcpy(&bits, &h, sizeof(bits));
-    return bits;
-#else
     uint32_t u = vk_f32_to_u32(f);
     uint32_t sign = (u >> 16) & 0x8000u;
-    uint32_t exp = (u >> 23) & 0xFFu;
-    uint32_t mant = u & 0x007FFFFFu;
-    if (exp == 0u) return (uint16_t)sign;
-    if (exp == 255u) return (uint16_t)(sign | 0x7C00u | (mant ? 0x0200u : 0u));
-    int e = (int)exp - 127 + 15;
-    if (e >= 31) return (uint16_t)(sign | 0x7C00u);
-    if (e <= 0) {
-        if (e < -10) return (uint16_t)sign;
-        uint32_t m = mant | 0x00800000u;
-        int shift = 14 - e;
+    uint32_t abs_u = u & 0x7FFFFFFFu;
+    if (__builtin_expect(abs_u >= 0x47800000u, 0)) {
+        if (abs_u > 0x7F800000u) return (uint16_t)(sign | 0x7E00u);
+        return (uint16_t)(sign | 0x7C00u);
+    }
+    if (__builtin_expect(abs_u < 0x38800000u, 0)) {
+        if (abs_u < 0x33000000u) return (uint16_t)sign;
+        uint32_t exp = abs_u >> 23;
+        uint32_t mant = (abs_u & 0x007FFFFFu) | 0x00800000u;
+        int shift = 126 - (int)exp;
         uint32_t round_bit = 1u << (shift - 1);
-        uint32_t rem = m & ((1u << shift) - 1u);
-        uint32_t h = m >> shift;
+        uint32_t rem = mant & ((1u << shift) - 1u);
+        uint32_t h = mant >> shift;
         if (rem > round_bit || (rem == round_bit && (h & 1u))) ++h;
         return (uint16_t)(sign | h);
     }
-    uint32_t rem = mant & 0x1FFFu;
-    uint32_t h = ((uint32_t)e << 10) | (mant >> 13);
-    if (rem > 0x1000u || (rem == 0x1000u && (h & 1u))) ++h;
-    return (uint16_t)(sign | h);
-#endif
+    uint32_t h_unrounded = (abs_u - 0x38000000u) >> 13;
+    uint32_t rem = abs_u & 0x1FFFu;
+    uint32_t inc = (rem > 0x1000u || (rem == 0x1000u && (h_unrounded & 1u))) ? 1u : 0u;
+    return (uint16_t)(sign | (h_unrounded + inc));
 }
 
 static inline float vk_f16_bits_to_f32(uint16_t h) {

@@ -201,7 +201,7 @@ static inline double vk_eval_fp64_alu_mult(VkPrecKind prec, double fp64_to_fp32_
     return 1.0;
 }
 
-static inline double vk_eval_fft_pass_mult(const VkDeviceFftConfig* dev_cfg, VkPrecKind prec, size_t nfft) {
+static inline double vk_eval_fft_pass_mult(const VkDeviceFftConfig* dev_cfg, VkPrecKind prec, size_t nfft, bool* out_is_single_pass) {
     size_t smem_elem_bytes = (prec == VK_PREC_HALF) ? 8u : vk_complex_bytes_for(prec);
     size_t smem_usable = dev_cfg->local_mem_size - (dev_cfg->local_mem_size / 16u);
     size_t sp_nfft = 2048u;
@@ -211,10 +211,13 @@ static inline double vk_eval_fft_pass_mult(const VkDeviceFftConfig* dev_cfg, VkP
         if (sp_nfft < 1024u) sp_nfft = 1024u;
         if (sp_nfft > sp_cap) sp_nfft = sp_cap;
     }
+    if (out_is_single_pass) *out_is_single_pass = (nfft <= sp_nfft);
     size_t three_pass_nfft = (prec == VK_PREC_DOUBLE || prec == VK_PREC_DF) ? ((size_t)1u << 19) : ((size_t)1u << 20);
-    if (nfft >= three_pass_nfft) return 1.75;
-    if (nfft > 4u * sp_nfft) return 1.45;
-    if (nfft > sp_nfft) return 1.30;
+    if (nfft >= three_pass_nfft) return 1.85;
+    if (nfft > 4u * sp_nfft) return 1.40;
+    if (nfft > sp_nfft) return 1.12;
+    /* Max single-pass FFT saturates SMEM per workgroup and restricts active waves per CU */
+    if (dev_cfg->is_gpu && nfft == sp_nfft && smem_elem_bytes <= 8u) return 1.38;
     return 1.0;
 }
 
@@ -234,19 +237,29 @@ static inline double vk_eval_gpu_block_cost(int Nf, int M, int degree, bool is_i
 
     double prec_bytes = (double)vk_complex_bytes_for(prec);
     double fp64_alu_mult = vk_eval_fp64_alu_mult(prec, fp64_to_fp32_ratio);
-    double fft_pass_mult = vk_eval_fft_pass_mult(dev_cfg, prec, (size_t)nfft);
-    double fft_cost = n_exec * B * (double)nfft * (0.045 + 0.008 * (double)log_nfft) * fft_pass_mult * (prec_bytes / 8.0) * fp64_alu_mult;
+    bool is_sp = false;
+    double fft_pass_mult = vk_eval_fft_pass_mult(dev_cfg, prec, (size_t)nfft, &is_sp);
+    double fft_prec_scale =
+        (prec == VK_PREC_HALF) ? (((double)nfft * prec_bytes > (double)vk_device_effective_l2_bytes(dev_cfg)) ? 0.65 : 0.90) : (prec_bytes / 8.0);
+
+    double l2_bytes = (double)vk_device_effective_l2_bytes(dev_cfg);
+    double active_bs = is_ihs ? B_chk : fmin(B_chk * 2.0, 4.0);
+    double fft_work_bytes = active_bs * (double)nfft * ((prec == VK_PREC_HALF) ? 8.0 : prec_bytes);
+    double trig_work_bytes = (is_ihs ? 1.0 : (double)(3 * degree)) * B_chk * (double)nout * prec_bytes;
+    double l2_ratio = (l2_bytes > 0.0) ? ((fft_work_bytes + 0.5 * trig_work_bytes) / l2_bytes) : 0.0;
+    double dram_mult = (l2_ratio > 0.85) ? (1.0 + 0.35 * fmin(4.0, l2_ratio - 0.85)) : 1.0;
+
+    double fft_cost = n_exec * B * (double)nfft * (0.045 + 0.008 * (double)log_nfft) * fft_pass_mult * fft_prec_scale * dram_mult * fp64_alu_mult;
 
     double spread_alu =
         (((prec == VK_PREC_FLOAT || prec == VK_PREC_HALF) && dev_cfg->has_atomic_f32) || (prec == VK_PREC_DOUBLE && dev_cfg->has_atomic_f64)) ? 0.65 : 1.0;
-    double spread_cost = n_exec * B * (double)M * (double)w * (0.45 * fp64_alu_mult * spread_alu);
+    /* Point metadata load amortizes over B_chk; atomic/register accumulation scales per batch item */
+    double spread_cost = n_exec * (n_chunks * (double)M * (0.8 + 0.15 * (double)w) + B * (double)M * (double)w * 0.18) * fp64_alu_mult * spread_alu * dram_mult;
 
     double phase_beta = (prec == VK_PREC_DF) ? 1.8 : ((prec == VK_PREC_DOUBLE) ? (1.0 * fp64_alu_mult) : 0.65);
     double phase_cost = n_factors * B * (double)M * phase_beta;
-    /* Splitting across multiple chunks repeats set_points and subgrid source construction */
-    double chunk_pre_cost = n_chunks * n_factors * ((double)M * (prec == VK_PREC_DOUBLE ? 6.0 : 2.5) + 4000.0);
-    /* Periodogram Levinson/IHS solve touches B * nout frequencies */
-    double solve_cost = (is_ihs ? 0.08 : 0.22 * (double)degree) * B * (double)nout * (prec_bytes / 8.0) * fp64_alu_mult;
+    double chunk_pre_cost = n_chunks * n_factors * ((double)M * (prec == VK_PREC_DOUBLE ? 2.5 : 0.6) + 800.0);
+    double solve_cost = (is_ihs ? 0.08 : 0.22 * (double)degree) * B * (double)nout * (prec_bytes / 8.0) * dram_mult * fp64_alu_mult;
 
     int slot_div = (num_slots > 0) ? num_slots : 1;
     if (slot_div > 4) slot_div = 4;
@@ -254,8 +267,11 @@ static inline double vk_eval_gpu_block_cost(int Nf, int M, int degree, bool is_i
     if (cus_per_slot < 4.0) cus_per_slot = 4.0;
     double eff_bs = B_chk * (is_ihs ? 1.0 : 1.5);
     double occ_pen = 1.0;
-    if (dev_cfg->is_gpu && B > 1.0 && eff_bs < cus_per_slot) {
-        occ_pen = 1.0 + 0.12 * ((cus_per_slot - eff_bs) / cus_per_slot);
+    if (dev_cfg->is_gpu && is_sp && eff_bs < cus_per_slot) {
+        /* Single-pass FFT launches 1 WG per batch item; small B under-utilizes wide CUs */
+        occ_pen = 1.0 + 0.35 * ((cus_per_slot - eff_bs) / cus_per_slot);
+    } else if (dev_cfg->is_gpu && B > 1.0 && eff_bs < cus_per_slot) {
+        occ_pen = 1.0 + 0.10 * ((cus_per_slot - eff_bs) / cus_per_slot);
     }
 
     double launch_overhead = n_exec * n_chunks * 500.0;
@@ -314,28 +330,31 @@ static inline double vk_eval_gpu_flat_cost(int Nf, int M, int degree, VkPswfMode
 
     double prec_bytes = (double)vk_complex_bytes_for(prec);
     double fp64_alu_mult = vk_eval_fp64_alu_mult(prec, fp64_to_fp32_ratio);
-    double mw = vk_eval_fft_pass_mult(dev_cfg, prec, (size_t)nfft_w);
-    double my = vk_eval_fft_pass_mult(dev_cfg, prec, (size_t)nfft_y);
+    double mw = vk_eval_fft_pass_mult(dev_cfg, prec, (size_t)nfft_w, nullptr);
+    double my = vk_eval_fft_pass_mult(dev_cfg, prec, (size_t)nfft_y, nullptr);
 
     double l2_bytes = (double)vk_device_effective_l2_bytes(dev_cfg);
     double fft_w_bytes = (double)nfft_w * prec_bytes;
     double trig_bytes = (double)(vk_nufft1_nout(N_w, mode) + vk_nufft1_nout(N_y, mode)) * prec_bytes;
+    double total_ratio = (l2_bytes > 0.0) ? ((fft_w_bytes + trig_bytes) / l2_bytes) : 1.0;
     double l2_spill = (l2_bytes > 0.0) ? (fft_w_bytes / l2_bytes) : 1.0;
-    double trig_spill = (l2_bytes > 0.0) ? (trig_bytes / l2_bytes) : 1.0;
-    double dram_mult = (l2_spill > 1.0) ? (1.0 + 1.2 * fmin(6.0, l2_spill - 1.0)) : 1.0;
-    double solve_spill = (trig_spill > 1.0) ? (1.5 + 1.4 * fmin(6.0, trig_spill - 1.0)) : 1.5;
+    double dram_mult = (total_ratio > 0.75) ? (1.0 + 1.4 * fmin(6.0, total_ratio - 0.75)) : 1.0;
+    /* Flat solve reads strided harmonic offsets h*k across [0, flat_nout_w), amplifying cache misses with degree */
+    double solve_spill = 1.6 + 0.45 * (double)degree * fmin(6.0, (l2_bytes > 0.0) ? (trig_bytes / (0.15 * l2_bytes)) : 1.0);
+    if (l2_spill > 0.5) solve_spill += 1.5 * fmin(4.0, l2_spill);
 
-    double fft_cost = ((double)nfft_w * (0.045 + 0.008 * (double)log_w) * mw + (double)nfft_y * (0.045 + 0.008 * (double)log_y) * my) * dram_mult *
-                      (prec_bytes / 8.0) * fp64_alu_mult;
+    double fft_w_prec = (prec == VK_PREC_HALF) ? (((double)nfft_w * prec_bytes > l2_bytes) ? 0.65 : 0.90) : (prec_bytes / 8.0);
+    double fft_cost = ((double)nfft_w * (0.045 + 0.008 * (double)log_w) * mw + (double)nfft_y * (0.045 + 0.008 * (double)log_y) * my) * dram_mult * fft_w_prec *
+                      fp64_alu_mult;
     double spread_alu =
         (((prec == VK_PREC_FLOAT || prec == VK_PREC_HALF) && dev_cfg->has_atomic_f32) || (prec == VK_PREC_DOUBLE && dev_cfg->has_atomic_f64)) ? 0.65 : 1.0;
     double n_set = (N_w == N_y) ? 1.0 : 2.0;
     double spread_cost = 2.0 * (double)M * (double)w * (0.45 * fp64_alu_mult * spread_alu) * dram_mult;
     double phase_beta = (prec == VK_PREC_DF) ? 1.8 : ((prec == VK_PREC_DOUBLE) ? (1.0 * fp64_alu_mult) : 0.65);
     double phase_cost = n_set * (double)M * phase_beta;
-    double pre_cost = n_set * ((double)M * (prec == VK_PREC_DOUBLE ? 6.0 : 2.5) + 4000.0);
+    double pre_cost = n_set * ((double)M * (prec == VK_PREC_DOUBLE ? 2.5 : 0.8) + 2000.0);
     double solve_cost = 0.22 * (double)degree * (double)Nf * solve_spill * (prec_bytes / 8.0) * fp64_alu_mult;
-    return fft_cost + spread_cost + phase_cost + solve_cost + pre_cost + 1000.0;
+    return fft_cost + spread_cost + phase_cost + solve_cost + pre_cost + 1500.0;
 }
 
 static inline VkGpuPlanChoice vk_choose_gpu_periodogram_plan_ex(int Nf, int M, int degree, bool is_ihs, bool has_cond, VkPswfMode mode, VkPrecKind prec,

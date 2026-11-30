@@ -1450,9 +1450,10 @@ bool vk_nufft1_plan_init(VkNufft1Plan* plan, VkDeviceContext* ctx, VkPrecKind pr
     bool need_spread_tune = false;
     bool has_spread_ov = plan->launch_cfg.spread_variant_override[0] != '\0' || plan->launch_cfg.fft_cfg.allow_emulated_local_mem;
     bool allow_rt_tune = (M >= 512) || (plan->max_bs >= 8u) || (plan->launch_cfg.fft_cfg.autotune == VK_AUTOTUNE_FORCE);
-    int m_bin = (M <= 128) ? 0 : ((M <= 1024) ? 1 : ((M <= 8192) ? 2 : 3));
+    int m_bin = (M <= 256) ? 0 : ((M <= 1536) ? 1 : ((M <= 8192) ? 2 : ((M <= 40960) ? 3 : 4)));
+    int bs_bin = (max_bs <= 2u) ? 0 : ((max_bs <= 8u) ? 1 : 2);
     char spr_slot[64], spr_key[512];
-    snprintf(spr_slot, sizeof(spr_slot), "nufft1_spr3_w%d_m%d", w, m_bin);
+    snprintf(spr_slot, sizeof(spr_slot), "nufft1_spr5_w%d_m%d_b%d", w, m_bin, bs_bin);
     vk_autotune_make_key(dev_cfg, vk_prec_tag(prec), plan->log_nfft, spr_slot, plan->sign, spr_key, sizeof(spr_key));
 
     if (plan->launch_cfg.spread_variant_override[0] != '\0') {
@@ -1579,7 +1580,10 @@ bool vk_nufft1_plan_init(VkNufft1Plan* plan, VkDeviceContext* ctx, VkPrecKind pr
         }
 
         if (n_pa > 1u) {
-            size_t tune_bs = plan->chunk_bs;
+            /* FastChi2/IHS typically invoke execute() with small-to-moderate batches (2..16);
+             * tuning FP16 at plan->chunk_bs (= 200+ from 4-byte FFT sizing) overflows L2 on
+             * transient FP32 atomic staging and mis-selects 6-dispatch bucket sort. */
+            size_t tune_bs = (plan->chunk_bs > 16u) ? 16u : plan->chunk_bs;
             size_t tune_part_bytes = (dev_cfg->global_mem_size >= ((size_t)4u << 30)) ? ((size_t)8u << 20) : ((size_t)2u << 20);
             VkBufferAlloc d_tune_y = {0}, d_tune_part = {0};
             if (vk_buf_create(ctx, tune_bs * (size_t)M * plan->complex_bytes, VK_MEM_DEVICE_LOCAL, &d_tune_y) &&
