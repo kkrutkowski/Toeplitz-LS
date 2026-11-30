@@ -33,6 +33,7 @@ static inline const char* vk_prec_tag(VkPrecKind p) {
 void vk_sanitize_cache_token(const char* raw, char* out, size_t out_cap);
 const char* vk_kernel_code_hash(void);
 VkInstance vk_get_instance(void);
+uint32_t vk_get_instance_api_version(void);
 double vk_now_ms(void);
 
 typedef struct VkDeviceDescriptor {
@@ -171,6 +172,9 @@ static inline bool vk_fft_launch_has_bitrev_overrides(const VkFftLaunchConfig* c
 }
 
 /* Persistent Disk + In-Memory AutotuneCache (v1 Vulkan) */
+typedef enum VkPrecompMode { VK_PRECOMP_AUTO = 0, VK_PRECOMP_DF = 1, VK_PRECOMP_FP64 = 2 } VkPrecompMode;
+VkPrecompMode vk_env_precomp_mode(void);
+
 typedef struct VkAutotuneEntry {
     VkPlanExecMode mode;
     char variant_id[64];

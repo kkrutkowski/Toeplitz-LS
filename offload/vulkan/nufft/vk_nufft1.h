@@ -25,6 +25,7 @@ typedef struct VkNufft1LaunchConfig {
     char deconv_variant_override[64];
     size_t chunk_bytes_override;
     bool use_geo_scale_fp16; /* true = geo-mean-1 FP16 table (FP16 IHS) */
+    bool use_fp64_precomp;   /* true = native FP64 points/weights/deconv-table */
 } VkNufft1LaunchConfig;
 
 static inline VkNufft1LaunchConfig vk_nufft1_launch_config_default(void) {
@@ -131,7 +132,9 @@ typedef struct VkNufft1Plan {
     int max_part_slots;
     bool use_task_list;
     VkBufferAlloc d_fft_buf;
+    VkBufferAlloc d_fft_f32_buf;
     VkBufferAlloc d_spread_partials;
+    bool use_fp64_precomp;
 } VkNufft1Plan;
 
 bool vk_nufft1_plan_init(VkNufft1Plan* plan, VkDeviceContext* ctx, VkPrecKind prec, int sign, int M, int N, int w, VkPswfMode mode, size_t max_bs,
@@ -161,5 +164,9 @@ bool vk_nufft1_record_execute(VkNufft1Plan* plan, VkCmdBatch* batch, VkBufferSli
 
 /* Host verification helper: unpermute compact SlotBitReversed [bs][nout] -> Natural [bs][nout]. */
 void vk_nufft1_unpermute_slots_to_natural_host(const void* h_slots, void* h_nat, size_t elem_bytes, int N, VkPswfMode mode, size_t bs);
+
+/* Micro-benchmark helper: record nufft_precompute_points_weights for either DF or FP64 precompute mode. */
+bool vk_record_nufft1_precomp_bench(VkDeviceContext* ctx, VkCmdBatch* batch, VkPrecKind prec, int w, bool use_fp64, VkBufferSlice d_x, VkBufferSlice d_tbl,
+                                    VkBufferSlice d_first, VkBufferSlice d_shift, VkBufferSlice d_weights, int M, int nfft, double df_scaled, size_t wg_size);
 
 #endif /* TLS_VK_NUFFT1_H */

@@ -17,6 +17,7 @@ from common_glsl import (
     glsl_bit_reverse,
     glsl_df_math,
     glsl_f16x2_math,
+    glsl_fp64_to_df,
     glsl_header,
     glsl_sincos2pi_df,
     glsl_sincos2pi_f32,
@@ -230,7 +231,99 @@ float f_log1p(float x) {{
 # ============================================================================
 
 
-def _gen_subgrid(prec: str) -> dict:
+def _gen_subgrid(prec: str, *, use_fp64: bool = False) -> dict:
+    if use_fp64 and prec != "d":
+        if prec == "h":
+            sc_t, buf_t = "float16_t", "uint"
+            hdr = glsl_header("h", fp16_storage=True, fp64=True) + glsl_sincos2pi_f64()
+            w_load = """
+    double wm  = double(d_w[pc.w_off + uint(m)]);
+    double ywm = (pc.has_yw != 0) ? double(d_yw[pc.yw_off + uint(m)]) : 0.0lf;"""
+            emit_fn = """
+uint subgrid_pack(double re, double im) {
+    return packHalf2x16(vec2(float(re), float(im)));
+}"""
+        elif prec == "f":
+            sc_t, buf_t = "float", "vec2"
+            hdr = glsl_header("f", fp64=True) + glsl_sincos2pi_f64()
+            w_load = """
+    double wm  = double(d_w[pc.w_off + uint(m)]);
+    double ywm = (pc.has_yw != 0) ? double(d_yw[pc.yw_off + uint(m)]) : 0.0lf;"""
+            emit_fn = """
+vec2 subgrid_pack(double re, double im) {
+    return vec2(float(re), float(im));
+}"""
+        else:  # df
+            sc_t, buf_t = "vec2", "vec4"
+            hdr = glsl_header("df", fp64=True) + glsl_sincos2pi_f64() + glsl_fp64_to_df()
+            w_load = """
+    vec2 wv = d_w[pc.w_off + uint(m)];
+    double wm = double(wv.x) + double(wv.y);
+    vec2 ywv = (pc.has_yw != 0) ? d_yw[pc.yw_off + uint(m)] : vec2(0.0f, 0.0f);
+    double ywm = double(ywv.x) + double(ywv.y);"""
+            emit_fn = """
+vec4 subgrid_pack(double re, double im) {
+    return vec4(fp64_to_df(re), fp64_to_df(im));
+}"""
+
+        src = (
+            hdr
+            + emit_fn
+            + f"""
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly  buffer XBuf   {{ double  d_x[]; }};
+layout(std430, binding = 1) readonly  buffer WBuf   {{ {sc_t}  d_w[]; }};
+layout(std430, binding = 2) readonly  buffer YwBuf  {{ {sc_t}  d_yw[]; }};
+layout(std430, binding = 3) writeonly buffer SrcBuf {{ {buf_t} d_src[]; }};
+
+layout(push_constant) uniform Push {{
+    double f0_base;
+    double f_step;
+    int    M;
+    int    b_count;
+    int    strip_b;
+    int    has_yw;
+    uint   x_off;
+    uint   w_off;
+    uint   yw_off;
+}} pc;
+
+void main() {{
+    int m  = int(gl_GlobalInvocationID.x);
+    int b0 = int(gl_WorkGroupID.y) * pc.strip_b;
+    if (m >= pc.M || b0 >= pc.b_count) return;
+    int b_end = min(b0 + pc.strip_b, pc.b_count);
+
+    double xm = d_x[pc.x_off + uint(m)];{w_load}
+
+    double fb0 = fma(double(b0), pc.f_step, pc.f0_base);
+    double c, s;
+    sincos2pi_branchless(xm * fb0, false, c, s);
+
+    uint M_u = uint(pc.M);
+    uint yw_stride = uint(pc.b_count) * M_u;
+    uint out_idx = uint(b0) * M_u + uint(m);
+    d_src[out_idx] = subgrid_pack(wm * c, wm * s);
+    if (pc.has_yw != 0) d_src[yw_stride + out_idx] = subgrid_pack(ywm * c, ywm * s);
+
+    if (b0 + 1 < b_end) {{
+        double dc, ds;
+        sincos2pi_branchless(xm * pc.f_step, false, dc, ds);
+        for (int b = b0 + 1; b < b_end; ++b) {{
+            double nc = fma(c, dc, -(s * ds));
+            double ns = fma(c, ds,   s * dc);
+            c = nc; s = ns;
+            out_idx += M_u;
+            d_src[out_idx] = subgrid_pack(wm * c, wm * s);
+            if (pc.has_yw != 0) d_src[yw_stride + out_idx] = subgrid_pack(ywm * c, ywm * s);
+        }}
+    }}
+}}
+"""
+        )
+        return {"source": src, "check_nocontract": False}
+
     if prec == "d":
         src = (
             glsl_header("d")
@@ -2039,6 +2132,8 @@ def generate_periodogram_shaders() -> dict[str, dict]:
     shaders: dict[str, dict] = {}
     for prec in ("h", "f", "df", "d"):
         shaders[f"subgrid_{prec}"] = _gen_subgrid(prec)
+        if prec != "d":
+            shaders[f"subgrid_{prec}_fp64"] = _gen_subgrid(prec, use_fp64=True)
         shaders[f"fastchi2_gls_{prec}"] = _gen_fastchi2_gls(prec)
         unroll_degs = (2, 3, 4, 5, 6, 7, 8) if prec in ("h", "f") else (2, 3, 4, 5)
         for deg in unroll_degs:

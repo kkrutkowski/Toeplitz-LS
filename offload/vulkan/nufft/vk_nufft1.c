@@ -238,7 +238,21 @@ static bool reg_q_supported(VkPrecKind prec, int q_val) {
     return false;
 }
 
-static VkShaderId shader_precompute_points_weights(VkPrecKind prec, int w) {
+static VkShaderId shader_precompute_points_weights(VkPrecKind prec, int w, bool use_fp64) {
+    if (use_fp64 && prec != VK_PREC_DOUBLE) {
+        switch (prec) {
+            case VK_PREC_HALF:
+                return (w == 4) ? VK_SHADER_nufft_precompute_points_weights_h_w4_fp64 : VK_SHADER_nufft_precompute_points_weights_h_w5_fp64;
+            case VK_PREC_FLOAT:
+                return (w == 8) ? VK_SHADER_nufft_precompute_points_weights_f_w8_fp64 : VK_SHADER_nufft_precompute_points_weights_f_w9_fp64;
+            case VK_PREC_DF:
+                if (w == 14) return VK_SHADER_nufft_precompute_points_weights_df_w14_fp64;
+                if (w == 15) return VK_SHADER_nufft_precompute_points_weights_df_w15_fp64;
+                return VK_SHADER_nufft_precompute_points_weights_df_w16_fp64;
+            case VK_PREC_DOUBLE:
+                break;
+        }
+    }
     switch (prec) {
         case VK_PREC_HALF:
             return (w == 4) ? VK_SHADER_nufft_precompute_points_weights_h_w4 : VK_SHADER_nufft_precompute_points_weights_h_w5;
@@ -286,6 +300,8 @@ static VkShaderId shader_reduce_part(VkPrecKind prec) {
 
 static VkShaderId shader_spread_point_atomic(VkPrecKind prec) {
     switch (prec) {
+        case VK_PREC_HALF:
+            return VK_SHADER_nufft_spread_point_atomic_h;
         case VK_PREC_FLOAT:
             return VK_SHADER_nufft_spread_point_atomic_f;
         case VK_PREC_DOUBLE:
@@ -373,9 +389,14 @@ static VkShaderId shader_spread_cpu_direct(VkPrecKind prec) {
     return VK_SHADER_COUNT;
 }
 
-static VkShaderId shader_deconv_table(VkPrecKind prec, int w, bool h_f32) {
+static VkShaderId shader_deconv_table(VkPrecKind prec, int w, bool h_f32, bool use_fp64) {
     if (h_f32 && prec == VK_PREC_HALF) {
         return (w == 4) ? VK_SHADER_nufft_deconv_table_h_f32_w4 : VK_SHADER_nufft_deconv_table_h_f32_w5;
+    }
+    if (use_fp64 && prec == VK_PREC_DF) {
+        if (w == 14) return VK_SHADER_nufft_deconv_table_df_w14_fp64;
+        if (w == 15) return VK_SHADER_nufft_deconv_table_df_w15_fp64;
+        return VK_SHADER_nufft_deconv_table_df_w16_fp64;
     }
     switch (prec) {
         case VK_PREC_HALF:
@@ -416,40 +437,44 @@ static VkShaderId shader_deconv_emit(VkPrecKind prec, int w) {
  * Kernel Dispatch Recorders
  * ============================================================================ */
 
-static bool record_precompute_points_weights(VkNufft1Plan* plan, VkCmdBatch* batch, VkBufferSlice d_x, int M, double df_scaled_d) {
-    const uint32_t wg = (uint32_t)(plan->precompute_wg > 0 ? plan->precompute_wg : 64u);
+static bool record_precompute_points_weights_raw(VkDeviceContext* ctx, VkCmdBatch* batch, VkPrecKind prec, int w, bool df_use_veltkamp, bool use_fp64,
+                                                 VkBufferSlice d_x, VkBufferSlice d_tbl, VkBufferSlice d_first, VkBufferSlice d_shift, VkBufferSlice d_weights,
+                                                 int M, int nfft, int phase_shift, uint32_t flags, double df_scaled_d, size_t wg_size) {
+    const uint32_t wg = (uint32_t)(wg_size > 0 ? wg_size : 64u);
     const uint32_t gx = ((uint32_t)M + wg - 1u) / wg;
-    const bool mode43 = (plan->mode == VK_PSWF43);
-    const int phase_shift = mode43 ? (plan->output_shift / 3) : plan->output_shift;
-    const uint32_t flags = (mode43 ? 1u : 0u) | ((plan->sign > 0) ? 2u : 0u);
+    const bool fp64 = (prec == VK_PREC_DOUBLE) || (use_fp64 && vk_ctx_config(ctx)->has_fp64);
 
     VkSpecConstEntry specs[2] = {
         {0u, wg},
-        {15u, plan->fft_plan.df_use_veltkamp ? 1u : 0u},
+        {15u, df_use_veltkamp ? 1u : 0u},
     };
-    size_t nspec = (plan->prec == VK_PREC_DOUBLE) ? 1u : 2u;
+    size_t nspec = fp64 ? 1u : 2u;
 
-    VkBufferSlice binds[5] = {
-        d_x,
-        vk_buf_slice(&plan->d_pswf_tbl, 0, VK_WHOLE_SIZE),
-        vk_buf_slice(&plan->d_first, 0, VK_WHOLE_SIZE),
-        vk_buf_slice(&plan->d_shift, 0, VK_WHOLE_SIZE),
-        vk_buf_slice(&plan->d_weights, 0, VK_WHOLE_SIZE),
-    };
-    VkShaderId sid = shader_precompute_points_weights(plan->prec, plan->w);
+    VkBufferSlice binds[5] = {d_x, d_tbl, d_first, d_shift, d_weights};
+    VkShaderId sid = shader_precompute_points_weights(prec, w, fp64);
 
-    if (plan->prec == VK_PREC_DOUBLE) {
-        VkPrecompPtsDPush pc = {df_scaled_d, M, plan->nfft, plan->w, phase_shift, flags, 0u};
-        const VkCompiledPipeline* pipe = vk_ctx_get_pipeline(plan->ctx, sid, 5u, sizeof(pc), specs, nspec, 0u);
+    if (fp64) {
+        VkPrecompPtsDPush pc = {df_scaled_d, M, nfft, w, phase_shift, flags, 0u};
+        const VkCompiledPipeline* pipe = vk_ctx_get_pipeline(ctx, sid, 5u, sizeof(pc), specs, nspec, 0u);
         if (!pipe) return false;
         return vk_batch_dispatch(batch, pipe, binds, 5u, &pc, sizeof(pc), gx, 1u, 1u);
     } else {
         VkDf dfs = vk_df_from_double(df_scaled_d);
-        VkPrecompPtsDfPush pc = {dfs.hi, dfs.lo, M, plan->nfft, plan->w, phase_shift, flags};
-        const VkCompiledPipeline* pipe = vk_ctx_get_pipeline(plan->ctx, sid, 5u, sizeof(pc), specs, nspec, 0u);
+        VkPrecompPtsDfPush pc = {dfs.hi, dfs.lo, M, nfft, w, phase_shift, flags};
+        const VkCompiledPipeline* pipe = vk_ctx_get_pipeline(ctx, sid, 5u, sizeof(pc), specs, nspec, 0u);
         if (!pipe) return false;
         return vk_batch_dispatch(batch, pipe, binds, 5u, &pc, sizeof(pc), gx, 1u, 1u);
     }
+}
+
+static bool record_precompute_points_weights(VkNufft1Plan* plan, VkCmdBatch* batch, VkBufferSlice d_x, int M, double df_scaled_d) {
+    const bool mode43 = (plan->mode == VK_PSWF43);
+    const int phase_shift = mode43 ? (plan->output_shift / 3) : plan->output_shift;
+    const uint32_t flags = (mode43 ? 1u : 0u) | ((plan->sign > 0) ? 2u : 0u);
+    return record_precompute_points_weights_raw(plan->ctx, batch, plan->prec, plan->w, plan->fft_plan.df_use_veltkamp, plan->use_fp64_precomp, d_x,
+                                                vk_buf_slice(&plan->d_pswf_tbl, 0, VK_WHOLE_SIZE), vk_buf_slice(&plan->d_first, 0, VK_WHOLE_SIZE),
+                                                vk_buf_slice(&plan->d_shift, 0, VK_WHOLE_SIZE), vk_buf_slice(&plan->d_weights, 0, VK_WHOLE_SIZE), M, plan->nfft,
+                                                phase_shift, flags, df_scaled_d, plan->precompute_wg);
 }
 
 static bool record_build_window_buckets(VkNufft1Plan* plan, VkCmdBatch* batch, int M, int win_elems, int num_wins, VkBufferSlice d_cnt, VkBufferSlice d_off,
@@ -561,9 +586,12 @@ static bool record_spread_cfg(VkNufft1Plan* plan, VkCmdBatch* batch, const VkSpr
     const size_t bs_packed = (cur_bs + plan->lanes - 1u) / plan->lanes;
 
     if (sc->use_point_atomic) {
-        VkDeviceSize fft_fill_bytes = (VkDeviceSize)cur_bs * (VkDeviceSize)plan->nfft * (VkDeviceSize)plan->complex_bytes;
+        const bool half_via_f32 = (plan->prec == VK_PREC_HALF);
+        VkBufferSlice spread_target = half_via_f32 ? vk_buf_slice(&plan->d_fft_f32_buf, 0, VK_WHOLE_SIZE) : d_fft_buf;
+        size_t elem_bytes = half_via_f32 ? (2u * sizeof(float)) : plan->complex_bytes;
+        VkDeviceSize fft_fill_bytes = (VkDeviceSize)cur_bs * (VkDeviceSize)plan->nfft * (VkDeviceSize)elem_bytes;
         vk_batch_barrier_c2t(batch);
-        vk_batch_fill(batch, d_fft_buf, fft_fill_bytes, 0u);
+        vk_batch_fill(batch, spread_target, fft_fill_bytes, 0u);
         vk_batch_barrier_t2c(batch);
         const uint32_t wg = (uint32_t)sc->wg_size;
         const uint32_t tj = (uint32_t)(sc->t_j > 0 ? sc->t_j : 1);
@@ -576,8 +604,18 @@ static bool record_spread_cfg(VkNufft1Plan* plan, VkCmdBatch* batch, const VkSpr
         VkSpreadPointAtomicPush pc = {M, plan->nfft, (uint32_t)M, (uint32_t)cur_bs, y_offset_elems};
         const VkCompiledPipeline* p = vk_ctx_get_pipeline(plan->ctx, shader_spread_point_atomic(plan->prec), 5u, sizeof(pc), specs, 5u, 0u);
         if (!p) return false;
-        VkBufferSlice b[5] = {d_weights, d_first, d_shift, d_y, d_fft_buf};
-        return vk_batch_dispatch(batch, p, b, 5u, &pc, sizeof(pc), gx, 1u, 1u);
+        VkBufferSlice b[5] = {d_weights, d_first, d_shift, d_y, spread_target};
+        if (!vk_batch_dispatch(batch, p, b, 5u, &pc, sizeof(pc), gx, 1u, 1u)) return false;
+        if (!half_via_f32) return true;
+
+        vk_batch_barrier_c2c(batch);
+        uint32_t total_elems = (uint32_t)cur_bs * (uint32_t)plan->nfft;
+        uint32_t pwg = (uint32_t)(plan->precompute_wg > 0 ? plan->precompute_wg : 256u);
+        VkSpecConstEntry pspec = {0u, pwg};
+        const VkCompiledPipeline* pp = vk_ctx_get_pipeline(plan->ctx, VK_SHADER_nufft_pack_f32_to_h, 2u, sizeof(uint32_t), &pspec, 1u, 0u);
+        if (!pp) return false;
+        VkBufferSlice pb[2] = {spread_target, d_fft_buf};
+        return vk_batch_dispatch(batch, pp, pb, 2u, &total_elems, sizeof(uint32_t), (total_elems + pwg - 1u) / pwg, 1u, 1u);
     }
 
     if (sc->use_cpu_direct) {
@@ -766,7 +804,7 @@ static bool record_build_deconv_table(VkNufft1Plan* plan, VkCmdBatch* batch, int
     const uint32_t gx = ((uint32_t)plan->nout + 63u) / 64u;
     const int mode43 = (plan->mode == VK_PSWF43) ? 1 : 0;
     VkBufferSlice b[2] = {vk_buf_slice(&plan->d_pswf_tbl, 0, VK_WHOLE_SIZE), d_out};
-    VkShaderId sid = shader_deconv_table(plan->prec, plan->w, h_f32);
+    VkShaderId sid = shader_deconv_table(plan->prec, plan->w, h_f32, plan->use_fp64_precomp);
 
     if (plan->prec == VK_PREC_DOUBLE) {
         VkDeconvTblF64Push pc = {output_scale, plan->nfft, plan->log_nfft, plan->nout, plan->output_shift, mode43, table_kind};
@@ -777,7 +815,8 @@ static bool record_build_deconv_table(VkNufft1Plan* plan, VkCmdBatch* batch, int
         VkDf sc = vk_df_from_double(output_scale);
         VkDeconvTblDfPush pc = {sc.hi, sc.lo, plan->nfft, plan->log_nfft, plan->nout, plan->output_shift, mode43, table_kind};
         VkSpecConstEntry spec = {15u, plan->fft_plan.df_use_veltkamp ? 1u : 0u};
-        const VkCompiledPipeline* p = vk_ctx_get_pipeline(plan->ctx, sid, 2u, sizeof(pc), &spec, 1u, 0u);
+        const VkCompiledPipeline* p =
+            vk_ctx_get_pipeline(plan->ctx, sid, 2u, sizeof(pc), plan->use_fp64_precomp ? nullptr : &spec, plan->use_fp64_precomp ? 0u : 1u, 0u);
         if (!p) return false;
         return vk_batch_dispatch(batch, p, b, 2u, &pc, sizeof(pc), gx, 1u, 1u);
     } else {
@@ -1038,20 +1077,23 @@ static size_t build_spread_candidates(const VkDeviceFftConfig* dev_cfg, VkPrecKi
         }
     }
 
-    /* Option 2b: point-parallel native atomic float candidates (f/d when hardware-supported) */
-    if (dev_cfg->is_gpu && ((prec == VK_PREC_FLOAT && dev_cfg->has_atomic_f32) || (prec == VK_PREC_DOUBLE && dev_cfg->has_atomic_f64))) {
+    /* Option 2b: point-parallel native atomic float candidates (h/f via atomic_f32, d via atomic_f64) */
+    if (dev_cfg->is_gpu &&
+        (((prec == VK_PREC_FLOAT || prec == VK_PREC_HALF) && dev_cfg->has_atomic_f32) || (prec == VK_PREC_DOUBLE && dev_cfg->has_atomic_f64))) {
         const int wg_hi = (dev_cfg->max_work_group_size >= 256u) ? 256 : (int)pow2_floor_i((int)dev_cfg->max_work_group_size);
         const int wg_lo = (wg_hi >= 128) ? 128 : wg_hi;
         const int t_j_lo = pow2_floor_i(w);
+        /* Avoid 6-dispatch bucket sort on small-M un-autotuned f/h grids when nfft >= 2048 */
+        const int bonus_base = ((prec == VK_PREC_FLOAT || prec == VK_PREC_HALF) && nfft >= 2048) ? 760 : 390;
         const struct {
             int wg;
             int tj;
             int bonus;
         } acfgs[4] = {
-            {wg_hi, t_j_lo, 390},
-            {wg_hi, t_j_hi, 375},
-            {wg_hi, 1, 360},
-            {wg_lo, t_j_lo, 345},
+            {wg_hi, t_j_lo, bonus_base},
+            {wg_hi, t_j_hi, bonus_base - 15},
+            {wg_hi, 1, bonus_base - 30},
+            {wg_lo, t_j_lo, bonus_base - 45},
         };
         for (int ai = 0; ai < 4; ++ai) {
             if (acfgs[ai].wg < acfgs[ai].tj || n >= cap) continue;
@@ -1391,6 +1433,7 @@ bool vk_nufft1_plan_init(VkNufft1Plan* plan, VkDeviceContext* ctx, VkPrecKind pr
     }
 
     const VkDeviceFftConfig* dev_cfg = vk_ctx_config(ctx);
+    plan->use_fp64_precomp = (prec == VK_PREC_DOUBLE) || (plan->launch_cfg.use_fp64_precomp && dev_cfg->has_fp64);
     vk_autotune_resolve_cache_path(plan->launch_cfg.fft_cfg.cache_path, plan->cache_path, sizeof(plan->cache_path));
     plan->precompute_wg = vk_device_default_padded_wg(dev_cfg, 256u);
 
@@ -1476,6 +1519,12 @@ bool vk_nufft1_plan_init(VkNufft1Plan* plan, VkDeviceContext* ctx, VkPrecKind pr
         !vk_buf_create(ctx, plan->chunk_bs * (size_t)plan->nfft * plan->complex_bytes, VK_MEM_DEVICE_LOCAL, &plan->d_fft_buf)) {
         vk_nufft1_plan_destroy(plan);
         return false;
+    }
+    if (prec == VK_PREC_HALF && dev_cfg->is_gpu && dev_cfg->has_atomic_f32 && (need_spread_tune || plan->spread_cfg.use_point_atomic)) {
+        if (!vk_buf_create(ctx, plan->chunk_bs * (size_t)plan->nfft * (2u * sizeof(float)), VK_MEM_DEVICE_LOCAL, &plan->d_fft_f32_buf)) {
+            vk_nufft1_plan_destroy(plan);
+            return false;
+        }
     }
 
     VkCmdBatch init_batch = {0};
@@ -1704,6 +1753,10 @@ bool vk_nufft1_plan_init(VkNufft1Plan* plan, VkDeviceContext* ctx, VkPrecKind pr
 
     vk_batch_destroy(&init_batch);
 
+    if (prec == VK_PREC_HALF && !plan->spread_cfg.use_point_atomic && plan->d_fft_f32_buf.buffer != VK_NULL_HANDLE) {
+        vk_buf_destroy(&plan->d_fft_f32_buf);
+    }
+
     if (plan->spread_cfg.use_smem && plan->spread_cfg.num_wins > 1) {
         if (!allocate_window_buckets(plan)) {
             vk_nufft1_plan_destroy(plan);
@@ -1757,6 +1810,7 @@ void vk_nufft1_plan_destroy(VkNufft1Plan* plan) {
     vk_buf_destroy(&plan->d_indirect_cmds);
     vk_buf_destroy(&plan->d_part_tiles);
     vk_buf_destroy(&plan->d_fft_buf);
+    vk_buf_destroy(&plan->d_fft_f32_buf);
     vk_buf_destroy(&plan->d_spread_partials);
     vk_dif_plan_destroy(&plan->fft_plan);
     memset(plan, 0, sizeof(*plan));
@@ -2044,4 +2098,10 @@ void vk_nufft1_unpermute_slots_to_natural_host(const void* h_slots, void* h_nat,
             }
         }
     }
+}
+
+bool vk_record_nufft1_precomp_bench(VkDeviceContext* ctx, VkCmdBatch* batch, VkPrecKind prec, int w, bool use_fp64, VkBufferSlice d_x, VkBufferSlice d_tbl,
+                                    VkBufferSlice d_first, VkBufferSlice d_shift, VkBufferSlice d_weights, int M, int nfft, double df_scaled, size_t wg_size) {
+    return record_precompute_points_weights_raw(ctx, batch, prec, w, false, use_fp64, d_x, d_tbl, d_first, d_shift, d_weights, M, nfft, nfft / 4, 3u, df_scaled,
+                                                wg_size);
 }

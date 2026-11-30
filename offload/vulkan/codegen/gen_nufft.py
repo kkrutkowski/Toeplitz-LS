@@ -19,6 +19,7 @@ from common_glsl import (
     glsl_bit_reverse,
     glsl_df_math,
     glsl_f16x2_math,
+    glsl_fp64_to_df,
     glsl_header,
     glsl_sincos2pi_df,
     glsl_sincos2pi_f32,
@@ -71,10 +72,50 @@ int nufft1_slot_to_k_prime(int slot_p, int log_nfft, int nfft, int output_shift)
     )
 
 
-def _emit_weight_eval_body(prec: str, w: int, n_even: int, n_odd: int) -> list[str]:
+def _emit_weight_eval_body(prec: str, w: int, n_even: int, n_odd: int, *, use_fp64: bool = False) -> list[str]:
     """Emit Horner weight evaluation writing d_weights[m*w .. (m+1)*w-1] from local register `u`."""
     n_left = w // 2
     odd_base = 4 + ((w + 1) // 2) * n_even
+    if use_fp64 and prec != "d":
+
+        def tbl_d(idx: int) -> str:
+            if prec == "df":
+                return f"(double(d_tbl[{idx}].x) + double(d_tbl[{idx}].y))"
+            return f"double(d_tbl[{idx}])"
+
+        def store_w(slot_expr: str, val_expr: str) -> list[str]:
+            if prec == "h":
+                return [f"        d_weights[{slot_expr}] = float16_t({val_expr});"]
+            if prec == "f":
+                return [f"        d_weights[{slot_expr}] = float({val_expr});"]
+            return [f"        d_weights[{slot_expr}] = fp64_to_df({val_expr});"]
+
+        lines = [
+            "    double t = u * u;",
+            f"    uint base = uint(m) * {w}u;",
+        ]
+        for j in range(n_left):
+            lines.append("    {")
+            lines.append(f"        double e_acc = {tbl_d(4 + j * n_even + (n_even - 1))};")
+            for k in range(n_even - 2, -1, -1):
+                lines.append(f"        e_acc = fma(e_acc, t, {tbl_d(4 + j * n_even + k)});")
+            lines.append(f"        double o_acc = {tbl_d(odd_base + j * n_odd + (n_odd - 1))};")
+            for k in range(n_odd - 2, -1, -1):
+                lines.append(f"        o_acc = fma(o_acc, t, {tbl_d(odd_base + j * n_odd + k)});")
+            lines.append("        double uo = u * o_acc;")
+            lines.extend(store_w(f"base + {j}u", "e_acc + uo"))
+            lines.extend(store_w(f"base + {w - 1 - j}u", "e_acc - uo"))
+            lines.append("    }")
+        if w & 1:
+            j_mid = w // 2
+            lines.append("    {")
+            lines.append(f"        double e_acc = {tbl_d(4 + j_mid * n_even + (n_even - 1))};")
+            for k in range(n_even - 2, -1, -1):
+                lines.append(f"        e_acc = fma(e_acc, t, {tbl_d(4 + j_mid * n_even + k)});")
+            lines.extend(store_w(f"base + {j_mid}u", "e_acc"))
+            lines.append("    }")
+        return lines
+
     if prec == "h":
         lines = [
             "    f16vec2 u_v = f16vec2(u, u);",
@@ -173,9 +214,79 @@ def _emit_weight_eval_body(prec: str, w: int, n_even: int, n_odd: int) -> list[s
     return lines
 
 
-def _gen_precompute_points_weights(prec: str, w: int, n_even: int, n_odd: int) -> dict:
+def _gen_precompute_points_weights(prec: str, w: int, n_even: int, n_odd: int, *, use_fp64: bool = False) -> dict:
     """Fused x-axis gridding + phase shift + PSWF weight evaluation (keeps u in register; removes d_u)."""
-    w_body = "\n".join(_emit_weight_eval_body(prec, w, n_even, n_odd))
+    w_body = "\n".join(_emit_weight_eval_body(prec, w, n_even, n_odd, use_fp64=use_fp64))
+    if use_fp64 and prec != "d":
+        if prec == "h":
+            hdr = glsl_header("h", fp16_storage=True, fp64=True) + glsl_sincos2pi_f64()
+            tbl_t, w_t, shift_t = "float", "float16_t", "uint"
+            shift_store = "    d_shift[m] = packHalf2x16(vec2(float(sr), float(si)));"
+        elif prec == "f":
+            hdr = glsl_header("f", fp64=True) + glsl_sincos2pi_f64()
+            tbl_t, w_t, shift_t = "float", "float", "vec2"
+            shift_store = "    d_shift[m] = vec2(float(sr), float(si));"
+        else:  # df
+            hdr = glsl_header("df", fp64=True) + glsl_sincos2pi_f64() + glsl_fp64_to_df()
+            tbl_t, w_t, shift_t = "vec2", "vec2", "vec4"
+            shift_store = "    d_shift[m] = vec4(fp64_to_df(sr), fp64_to_df(si));"
+        src = (
+            hdr
+            + f"""
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly  buffer XBuf     {{ double     d_x[]; }};
+layout(std430, binding = 1) readonly  buffer TblBuf   {{ {tbl_t}    d_tbl[]; }};
+layout(std430, binding = 2) writeonly buffer FirstBuf {{ int        d_first[]; }};
+layout(std430, binding = 3) writeonly buffer ShiftBuf {{ {shift_t}  d_shift[]; }};
+layout(std430, binding = 4) writeonly buffer WBuf     {{ {w_t}      d_weights[]; }};
+
+layout(push_constant) uniform Push {{
+    double df_scaled;
+    int    M;
+    int    nfft;
+    int    w;
+    int    phase_shift;
+    uint   flags;
+}} pc;
+
+void main() {{
+    int m = int(gl_GlobalInvocationID.x);
+    if (m >= pc.M) return;
+
+    bool mode43   = (pc.flags & 1u) != 0u;
+    bool pos_sign = (pc.flags & 2u) != 0u;
+
+    double xm = d_x[m] * pc.df_scaled;
+    double nfft_d = double(pc.nfft);
+    double inv_nfft_d = 1.0lf / nfft_d;
+    double x_n = xm * nfft_d;
+    double m_left_d = ceil(x_n - 0.5lf * double(pc.w));
+
+    double u = 2.0lf * (m_left_d - x_n) + double(pc.w - 1);
+    u = clamp(u, -1.0lf, 1.0lf);
+
+    double rem_d = m_left_d - floor(m_left_d * inv_nfft_d) * nfft_d;
+    int first = int(rem_d) & (pc.nfft - 1);
+
+    double phase = xm * double(pc.phase_shift);
+    double c, s;
+    sincos2pi_branchless(phase, false, c, s);
+    double sr = c, si = s;
+    if (mode43) {{
+        sr = c * fma(4.0lf, c * c, -3.0lf);
+        si = s * fma(-4.0lf, s * s, 3.0lf);
+    }}
+    if (!pos_sign) si = -si;
+
+    d_first[m] = first;
+{shift_store}
+{w_body}
+}}
+"""
+        )
+        return {"source": src, "check_nocontract": False}
+
     if prec == "d":
         src = (
             glsl_header("d")
@@ -1759,13 +1870,13 @@ void main() {{
     return {"source": src, "check_nocontract": d["check_nc"]}
 
 
-def _emit_eval_pswf_phi_fn(prec: str, w: int, n_even: int, n_odd: int) -> str:
+def _emit_eval_pswf_phi_fn(prec: str, w: int, n_even: int, n_odd: int, *, use_fp64: bool = False) -> str:
     """Emit eval_pswf_phi(int abs_k_prime, ...) matching pswf_coeffs.hpp (0 local spills)."""
     n_half = (w + 1) // 2
     n_left = w // 2
     odd_base = 4 + n_half * n_even
 
-    if prec in ("h", "f"):
+    if prec in ("h", "f") and not use_fp64:
         lines = [
             "float eval_pswf_phi(int abs_k_prime, float inv_nfft) {",
             "    float eta = (d_tbl[3] * inv_nfft) * float(abs_k_prime);",
@@ -1795,10 +1906,16 @@ def _emit_eval_pswf_phi_fn(prec: str, w: int, n_even: int, n_odd: int) -> str:
         lines.append("}")
         return "\n".join(lines) + "\n"
 
-    if prec == "d":
+    if prec == "d" or (prec == "df" and use_fp64):
+
+        def tbl_d(idx: int) -> str:
+            if prec == "df":
+                return f"(double(d_tbl[{idx}].x) + double(d_tbl[{idx}].y))"
+            return f"d_tbl[{idx}]"
+
         lines = [
             "double eval_pswf_phi(int abs_k_prime, double inv_nfft) {",
-            "    double eta = (d_tbl[3] * inv_nfft) * double(abs_k_prime);",
+            f"    double eta = ({tbl_d(3)} * inv_nfft) * double(abs_k_prime);",
             f"    double s = {0.5 * w:.1f}lf * (1.0lf - eta);",
             "    int j = int(s);",
             f"    if (j >= {n_half}) j = {n_half - 1};",
@@ -1811,15 +1928,15 @@ def _emit_eval_pswf_phi_fn(prec: str, w: int, n_even: int, n_odd: int) -> str:
             lines.append(f"    mask[{jj}] = (j == {jj}) ? 1.0lf : 0.0lf;")
         lines.append("    double e_acc = 0.0lf;")
         for m in range(n_even - 1, -1, -1):
-            lines.append(f"    {{ double c_e = mask[0] * d_tbl[{4 + 0 * n_even + m}];")
+            lines.append(f"    {{ double c_e = mask[0] * {tbl_d(4 + 0 * n_even + m)};")
             for jj in range(1, n_half):
-                lines.append(f"      c_e = fma(mask[{jj}], d_tbl[{4 + jj * n_even + m}], c_e);")
+                lines.append(f"      c_e = fma(mask[{jj}], {tbl_d(4 + jj * n_even + m)}, c_e);")
             lines.append("      e_acc = c_e; }" if m == n_even - 1 else "      e_acc = fma(e_acc, t, c_e); }")
         lines.append("    double o_acc = 0.0lf;")
         for m in range(n_odd - 1, -1, -1):
-            lines.append(f"    {{ double c_o = mask[0] * d_tbl[{odd_base + 0 * n_odd + m}];")
+            lines.append(f"    {{ double c_o = mask[0] * {tbl_d(odd_base + 0 * n_odd + m)};")
             for jj in range(1, n_left):
-                lines.append(f"      c_o = fma(mask[{jj}], d_tbl[{odd_base + jj * n_odd + m}], c_o);")
+                lines.append(f"      c_o = fma(mask[{jj}], {tbl_d(odd_base + jj * n_odd + m)}, c_o);")
             lines.append("      o_acc = c_o; }" if m == n_odd - 1 else "      o_acc = fma(o_acc, t, c_o); }")
         lines.append("    return fma(u, o_acc, e_acc);")
         lines.append("}")
@@ -1885,7 +2002,7 @@ def _emit_eval_pswf_phi_fn(prec: str, w: int, n_even: int, n_odd: int) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _gen_deconv_table(prec: str, w: int, n_even: int, n_odd: int, *, f32_out: bool = False) -> dict:
+def _gen_deconv_table(prec: str, w: int, n_even: int, n_odd: int, *, f32_out: bool = False, use_fp64: bool = False) -> dict:
     if prec == "h":
         hdr = glsl_header("f" if f32_out else "h", fp16_storage=(not f32_out))
         tbl_t = "float"
@@ -1905,6 +2022,18 @@ def _gen_deconv_table(prec: str, w: int, n_even: int, n_odd: int, *, f32_out: bo
     float inv_nfft = 1.0f / float(pc.nfft);
     float phi = eval_pswf_phi(abs_kp, inv_nfft);
     d_out[i] = (pc.table_kind == 0) ? (d_tbl[1] * phi) : ((pc.output_scale * d_tbl[2]) / phi);"""
+    elif prec == "df" and use_fp64:
+        hdr = glsl_header("df", fp64=True) + glsl_fp64_to_df()
+        tbl_t, out_t, scale_t = "vec2", "vec2", "vec2"
+        check_nc = False
+        eval_body = """
+    double inv_nfft = 1.0lf / double(pc.nfft);
+    double phi = eval_pswf_phi(abs_kp, inv_nfft);
+    double tbl1 = double(d_tbl[1].x) + double(d_tbl[1].y);
+    double tbl2 = double(d_tbl[2].x) + double(d_tbl[2].y);
+    double out_sc = double(pc.output_scale.x) + double(pc.output_scale.y);
+    double res = (pc.table_kind == 0) ? (tbl1 * phi) : ((out_sc * tbl2) / phi);
+    d_out[i] = fp64_to_df(res);"""
     elif prec == "df":
         hdr = glsl_header("df") + glsl_df_math()
         tbl_t, out_t, scale_t = "vec2", "vec2", "vec2"
@@ -1948,7 +2077,7 @@ layout(push_constant) uniform Push {{
     int mode43;
     int table_kind;
 }} pc;
-{_emit_eval_pswf_phi_fn(prec, w, n_even, n_odd)}
+{_emit_eval_pswf_phi_fn(prec, w, n_even, n_odd, use_fp64=use_fp64)}
 void main() {{
     int i = int(gl_GlobalInvocationID.x);
     if (i >= pc.nout) return;
@@ -2247,13 +2376,26 @@ void main() {{
 
 
 def _gen_spread_point_atomic(prec: str) -> dict:
-    """Option 2b: point-parallel NUFFT spreading using GL_EXT_shader_atomic_float (f/d)."""
-    assert prec in ("f", "d")
+    """Option 2b: point-parallel NUFFT spreading using GL_EXT_shader_atomic_float (h/f/d)."""
+    assert prec in ("h", "f", "d")
     is_d = prec == "d"
-    hdr = glsl_header(prec, atomic_f32=(not is_d), atomic_f64=is_d)
+    is_h = prec == "h"
+    hdr = glsl_header(prec, fp16_storage=is_h, atomic_f32=(not is_d), atomic_f64=is_d)
+    if is_h:
+        hdr += glsl_f16x2_math()
     real_t = "double" if is_d else "float"
-    buf_t = "dvec2" if is_d else "vec2"
+    w_t = "float16_t" if is_h else real_t
+    y_buf_t = "uint" if is_h else ("dvec2" if is_d else "vec2")
     fma_fn = "fma"
+    shift_load = "vec2 sh = vec2(u32_to_f16x2(d_shift[m]));" if is_h else f"{y_buf_t} sh = d_shift[m];"
+    y_load = (
+        "vec2 yv = vec2(u32_to_f16x2(d_y[pc.y_offset_elems + b * pc.total_M_stride + uint(m)]));"
+        if is_h
+        else f"{y_buf_t} yv = d_y[pc.y_offset_elems + b * pc.total_M_stride + uint(m)];"
+    )
+
+    def w_cast(expr: str) -> str:
+        return f"float({expr})" if is_h else expr
 
     src = (
         hdr
@@ -2266,10 +2408,10 @@ layout(constant_id = 4) const uint MULTIPASS = 0u;
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
-layout(std430, binding = 0) readonly buffer WBuf      {{ {real_t} d_weights[]; }};
+layout(std430, binding = 0) readonly buffer WBuf      {{ {w_t} d_weights[]; }};
 layout(std430, binding = 1) readonly buffer FirstBuf  {{ int      d_first[]; }};
-layout(std430, binding = 2) readonly buffer ShiftBuf  {{ {buf_t}  d_shift[]; }};
-layout(std430, binding = 3) readonly buffer YBuf      {{ {buf_t}  d_y[]; }};
+layout(std430, binding = 2) readonly buffer ShiftBuf  {{ {y_buf_t}  d_shift[]; }};
+layout(std430, binding = 3) readonly buffer YBuf      {{ {y_buf_t}  d_y[]; }};
 layout(std430, binding = 4) buffer          FftScalar {{ {real_t} d_fft_scalar[]; }};
 
 layout(push_constant) uniform Push {{
@@ -2287,14 +2429,14 @@ void main() {{
         int m = tid;
         if (m >= pc.M) return;
         int first = d_first[m];
-        {buf_t} sh = d_shift[m];
+        {shift_load}
         {real_t} wl[18];
         uint w_off = uint(m) * W_CONST;
         for (int j = 0; j < int(W_CONST); ++j) {{
-            wl[j] = d_weights[w_off + uint(j)];
+            wl[j] = {w_cast("d_weights[w_off + uint(j)]")};
         }}
         for (uint b = 0u; b < pc.chunk_bs; ++b) {{
-            {buf_t} yv = d_y[pc.y_offset_elems + b * pc.total_M_stride + uint(m)];
+            {y_load}
             {real_t} sy_r = {fma_fn}(yv.x, sh.x, -yv.y * sh.y);
             {real_t} sy_i = {fma_fn}(yv.x, sh.y,  yv.y * sh.x);
             uint b_off = b * uint(pc.nfft);
@@ -2309,18 +2451,18 @@ void main() {{
         if (m >= pc.M) return;
         int lane_t = tid & int(T_J - 1u);
         int first = d_first[m];
-        {buf_t} sh = d_shift[m];
+        {shift_load}
         uint w_off = uint(m) * W_CONST;
         int j0 = lane_t;
         int j1 = lane_t + int(T_J);
         bool en0 = (j0 < int(W_CONST));
         bool en1 = (MULTIPASS != 0u) && (j1 < int(W_CONST));
-        {real_t} w0 = en0 ? d_weights[w_off + uint(j0)] : {real_t}(0.0);
-        {real_t} w1 = en1 ? d_weights[w_off + uint(j1)] : {real_t}(0.0);
+        {real_t} w0 = en0 ? {w_cast("d_weights[w_off + uint(j0)]")} : {real_t}(0.0);
+        {real_t} w1 = en1 ? {w_cast("d_weights[w_off + uint(j1)]")} : {real_t}(0.0);
         uint bin0 = uint((first + j0) & nfft_mask);
         uint bin1 = uint((first + j1) & nfft_mask);
         for (uint b = 0u; b < pc.chunk_bs; ++b) {{
-            {buf_t} yv = d_y[pc.y_offset_elems + b * pc.total_M_stride + uint(m)];
+            {y_load}
             {real_t} sy_r = {fma_fn}(yv.x, sh.x, -yv.y * sh.y);
             {real_t} sy_i = {fma_fn}(yv.x, sh.y,  yv.y * sh.x);
             uint b_off = b * uint(pc.nfft);
@@ -2342,6 +2484,31 @@ void main() {{
     return {"source": src, "check_nocontract": False}
 
 
+def _gen_pack_f32_to_h() -> dict:
+    """Pack transient FP32 complex grid (vec2) into packed FP16 complex grid (uint)."""
+    src = (
+        glsl_header(None)
+        + """
+layout(constant_id = 0) const uint WG_SIZE = 256u;
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly  buffer InF32  { vec2 d_in[]; };
+layout(std430, binding = 1) writeonly buffer OutH   { uint d_out[]; };
+
+layout(push_constant) uniform Push {
+    uint total_elems;
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.total_elems) return;
+    d_out[idx] = packHalf2x16(d_in[idx]);
+}
+"""
+    )
+    return {"source": src, "check_nocontract": False}
+
+
 def generate_nufft_shaders() -> dict[str, dict]:
     shaders: dict[str, dict] = {}
 
@@ -2351,10 +2518,12 @@ def generate_nufft_shaders() -> dict[str, dict]:
         shaders[f"nufft_spread_cpu_direct_{prec}"] = _gen_spread_cpu_direct(prec)
         shaders[f"nufft_reduce_grid_{prec}"] = _gen_reduce_grid(prec)
         shaders[f"nufft_reduce_part_{prec}"] = _gen_reduce_part(prec)
-        if prec in ("f", "d"):
+        if prec in ("h", "f", "d"):
             shaders[f"nufft_spread_point_atomic_{prec}"] = _gen_spread_point_atomic(prec)
         for q_val in REG_Q_BY_PREC[prec]:
             shaders[f"nufft_spread_reg_{prec}_q{q_val}"] = _gen_spread_reg(prec, q_val)
+
+    shaders["nufft_pack_f32_to_h"] = _gen_pack_f32_to_h()
 
     shaders.update(_gen_bucket_shaders())
 
@@ -2362,6 +2531,10 @@ def generate_nufft_shaders() -> dict[str, dict]:
         shaders[f"nufft_precompute_points_weights_{prec}_w{w}"] = _gen_precompute_points_weights(prec, w, n_even, n_odd)
         shaders[f"nufft_deconv_table_{prec}_w{w}"] = _gen_deconv_table(prec, w, n_even, n_odd, f32_out=False)
         shaders[f"nufft_deconv_emit_{prec}_w{w}"] = _gen_deconv_emit(prec, w, n_even, n_odd)
+        if prec != "d":
+            shaders[f"nufft_precompute_points_weights_{prec}_w{w}_fp64"] = _gen_precompute_points_weights(prec, w, n_even, n_odd, use_fp64=True)
+        if prec == "df":
+            shaders[f"nufft_deconv_table_df_w{w}_fp64"] = _gen_deconv_table("df", w, n_even, n_odd, use_fp64=True)
         if prec == "h":
             shaders[f"nufft_deconv_table_h_f32_w{w}"] = _gen_deconv_table("h", w, n_even, n_odd, f32_out=True)
 

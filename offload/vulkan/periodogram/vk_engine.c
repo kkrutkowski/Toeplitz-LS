@@ -129,6 +129,7 @@ typedef struct VkPlanCacheEntry {
     int N_block;
     VkPswfMode mode;
     bool geo_fp16;
+    bool fp64_precomp;
     size_t est_bytes;
     VkNufft1Plan plan;
 } VkPlanCacheEntry;
@@ -207,10 +208,11 @@ static void slot_enforce_budget(VkStreamSlot* s, size_t slot_budget, size_t need
     }
 }
 
-static size_t slot_find_plan_idx(const VkStreamSlot* s, VkPrecKind prec, int N_block, size_t min_bs, VkPswfMode mode, bool geo_fp16) {
+static size_t slot_find_plan_idx(const VkStreamSlot* s, VkPrecKind prec, int N_block, size_t min_bs, VkPswfMode mode, bool geo_fp16, bool fp64_precomp) {
     for (size_t i = 0; i < s->plan_count; ++i) {
         const VkPlanCacheEntry* e = &s->plans[i];
-        if (e->prec == prec && e->N_block == N_block && e->mode == mode && e->geo_fp16 == geo_fp16 && e->plan.max_bs >= min_bs) {
+        if (e->prec == prec && e->N_block == N_block && e->mode == mode && e->geo_fp16 == geo_fp16 && e->fp64_precomp == fp64_precomp &&
+            e->plan.max_bs >= min_bs) {
             return i;
         }
     }
@@ -218,11 +220,11 @@ static size_t slot_find_plan_idx(const VkStreamSlot* s, VkPrecKind prec, int N_b
 }
 
 static size_t slot_get_or_create_plan_idx(VkStreamSlot* s, vk_mutex_t* plan_create_mtx, size_t slot_budget, VkPrecKind prec, int M_hint, int N_block, int w,
-                                          size_t plan_max_bs, size_t min_bs, VkPswfMode mode, bool geo_fp16) {
+                                          size_t plan_max_bs, size_t min_bs, VkPswfMode mode, bool geo_fp16, bool fp64_precomp) {
     size_t replace_idx = SIZE_MAX;
     for (size_t i = 0; i < s->plan_count; ++i) {
         VkPlanCacheEntry* e = &s->plans[i];
-        if (e->prec == prec && e->N_block == N_block && e->mode == mode && e->geo_fp16 == geo_fp16) {
+        if (e->prec == prec && e->N_block == N_block && e->mode == mode && e->geo_fp16 == geo_fp16 && e->fp64_precomp == fp64_precomp) {
             if (e->plan.max_bs >= min_bs) return i;
             replace_idx = i;
             break;
@@ -256,6 +258,7 @@ static size_t slot_get_or_create_plan_idx(VkStreamSlot* s, vk_mutex_t* plan_crea
     vk_mutex_lock(plan_create_mtx);
     VkNufft1LaunchConfig cfg = vk_nufft1_launch_config_default();
     cfg.use_geo_scale_fp16 = geo_fp16;
+    cfg.use_fp64_precomp = fp64_precomp;
     size_t idx = s->plan_count;
     VkPlanCacheEntry* e = &s->plans[idx];
     memset(e, 0, sizeof(*e));
@@ -267,6 +270,7 @@ static size_t slot_get_or_create_plan_idx(VkStreamSlot* s, vk_mutex_t* plan_crea
     e->N_block = N_block;
     e->mode = mode;
     e->geo_fp16 = geo_fp16;
+    e->fp64_precomp = fp64_precomp;
     e->est_bytes = est_bytes;
     s->plan_count++;
     s->cached_plan_bytes += est_bytes;
@@ -274,8 +278,8 @@ static size_t slot_get_or_create_plan_idx(VkStreamSlot* s, vk_mutex_t* plan_crea
 }
 
 static VkNufft1Plan* slot_get_or_create_plan(VkStreamSlot* s, vk_mutex_t* plan_create_mtx, size_t slot_budget, VkPrecKind prec, int M_hint, int N_block, int w,
-                                             size_t plan_max_bs, VkPswfMode mode, bool geo_fp16) {
-    size_t idx = slot_get_or_create_plan_idx(s, plan_create_mtx, slot_budget, prec, M_hint, N_block, w, plan_max_bs, 1u, mode, geo_fp16);
+                                             size_t plan_max_bs, VkPswfMode mode, bool geo_fp16, bool fp64_precomp) {
+    size_t idx = slot_get_or_create_plan_idx(s, plan_create_mtx, slot_budget, prec, M_hint, N_block, w, plan_max_bs, 1u, mode, geo_fp16, fp64_precomp);
     return (idx != SIZE_MAX) ? &s->plans[idx].plan : nullptr;
 }
 
@@ -298,6 +302,8 @@ typedef struct VkDeviceRuntime {
     vk_mutex_t fp64_probe_mtx;
     bool fp64_probed;
     double fp64_to_fp32_ratio;
+    bool precomp_probed[4];
+    bool precomp_use_fp64[4];
 } VkDeviceRuntime;
 
 static vk_mutex_t g_rt_mgr_mtx = VK_MUTEX_INITIALIZER;
@@ -465,6 +471,154 @@ static double rt_query_fp64_ratio(VkDeviceRuntime* rt) {
     return r;
 }
 
+typedef struct PrecompBenchCtx {
+    VkDeviceContext* ctx;
+    VkCmdBatch batch;
+    VkPrecKind prec;
+    int w;
+    int M;
+    int b_count;
+    int nfft;
+    size_t wg_size;
+    VkBufferAlloc d_x, d_w, d_yw, d_src, d_tbl, d_first, d_shift, d_weights;
+} PrecompBenchCtx;
+
+static const char* prec_tag_str(VkPrecKind prec) {
+    switch (prec) {
+        case VK_PREC_HALF:
+            return "h";
+        case VK_PREC_FLOAT:
+            return "f";
+        case VK_PREC_DF:
+            return "df";
+        case VK_PREC_DOUBLE:
+            return "d";
+    }
+    return "f";
+}
+
+static bool precomp_bench_run(size_t cand_idx, int reps, void* user_data) {
+    PrecompBenchCtx* bc = (PrecompBenchCtx*)user_data;
+    bool fp64 = (cand_idx == 1u);
+    VkBufferSlice s_x = vk_buf_slice(&bc->d_x, 0, VK_WHOLE_SIZE);
+    VkBufferSlice s_w = vk_buf_slice(&bc->d_w, 0, VK_WHOLE_SIZE);
+    VkBufferSlice s_yw = vk_buf_slice(&bc->d_yw, 0, VK_WHOLE_SIZE);
+    VkBufferSlice s_src = vk_buf_slice(&bc->d_src, 0, VK_WHOLE_SIZE);
+    VkBufferSlice s_tbl = vk_buf_slice(&bc->d_tbl, 0, VK_WHOLE_SIZE);
+    VkBufferSlice s_first = vk_buf_slice(&bc->d_first, 0, VK_WHOLE_SIZE);
+    VkBufferSlice s_shift = vk_buf_slice(&bc->d_shift, 0, VK_WHOLE_SIZE);
+    VkBufferSlice s_weights = vk_buf_slice(&bc->d_weights, 0, VK_WHOLE_SIZE);
+    if (!vk_batch_begin(&bc->batch)) return false;
+    for (int r = 0; r < reps; ++r) {
+        if (!vk_record_build_subgrid_sources(bc->ctx, &bc->batch, bc->prec, false, fp64, s_x, 0u, s_w, 0u, s_yw, 0u, true, s_src, bc->M, 0, bc->b_count, 10.0,
+                                             0.01, bc->wg_size)) {
+            return false;
+        }
+        if (!vk_record_nufft1_precomp_bench(bc->ctx, &bc->batch, bc->prec, bc->w, fp64, s_x, s_tbl, s_first, s_shift, s_weights, bc->M, bc->nfft, 1e-4,
+                                            bc->wg_size)) {
+            return false;
+        }
+        if (r + 1 < reps) vk_batch_barrier_c2c(&bc->batch);
+    }
+    return vk_batch_submit_and_wait(&bc->batch);
+}
+
+static bool precomp_bench_conserv(size_t a, size_t b, void* user_data) {
+    (void)b;
+    (void)user_data;
+    return (a == 0u); /* Conservative tie-breaker prefers Dekker DF over native FP64 */
+}
+
+static bool rt_query_precomp_fp64(VkDeviceRuntime* rt, VkPrecKind prec) {
+    const VkDeviceFftConfig* dev_cfg = vk_ctx_config(rt->ctx);
+    if (!dev_cfg->has_fp64) return false;
+    if (prec == VK_PREC_DOUBLE) return true;
+
+    VkPrecompMode emode = vk_env_precomp_mode();
+    if (emode == VK_PRECOMP_DF) return false;
+    if (emode == VK_PRECOMP_FP64) return true;
+
+    int pidx = (int)prec;
+    vk_mutex_lock(&rt->fp64_probe_mtx);
+    if (rt->precomp_probed[pidx]) {
+        bool v = rt->precomp_use_fp64[pidx];
+        vk_mutex_unlock(&rt->fp64_probe_mtx);
+        return v;
+    }
+
+    char cpath[512] = {0};
+    char ckey[384] = {0};
+    vk_autotune_resolve_cache_path(nullptr, cpath, sizeof(cpath));
+    vk_autotune_make_key(dev_cfg, prec_tag_str(prec), 0, "precomp", 1, ckey, sizeof(ckey));
+    VkAutotuneEntry ent = {0};
+    if (vk_autotune_cache_get(cpath, ckey, &ent)) {
+        bool chosen = (strcmp(ent.variant_id, "fp64") == 0);
+        rt->precomp_probed[pidx] = true;
+        rt->precomp_use_fp64[pidx] = chosen;
+        vk_mutex_unlock(&rt->fp64_probe_mtx);
+        return chosen;
+    }
+
+    bool chosen = false;
+    PrecompBenchCtx bc = {0};
+    bc.ctx = rt->ctx;
+    bc.prec = prec;
+    bc.w = (prec == VK_PREC_HALF) ? 4 : ((prec == VK_PREC_FLOAT) ? 8 : 14);
+    bc.M = dev_cfg->is_gpu ? 2048 : 512;
+    bc.b_count = dev_cfg->is_gpu ? 32 : 8;
+    bc.nfft = 8192;
+    bc.wg_size = vk_device_default_padded_wg(dev_cfg, 256u);
+
+    size_t tbl_bytes = 0u;
+    const void* tbl_host = vk_pswf_get_flat_table(prec, bc.w, VK_PSWF43, false, &tbl_bytes);
+    size_t sbytes = vk_scalar_bytes_for(prec);
+    size_t cbytes = vk_complex_bytes_for(prec);
+    VkBufferAlloc h_tbl = {0};
+    if (tbl_host && tbl_bytes > 0u && vk_batch_init(&bc.batch, rt->ctx, 0u) && vk_buf_create(rt->ctx, tbl_bytes, VK_MEM_HOST_UPLOAD, &h_tbl) &&
+        vk_buf_create(rt->ctx, (size_t)bc.M * 8u, VK_MEM_DEVICE_LOCAL, &bc.d_x) &&
+        vk_buf_create(rt->ctx, (size_t)bc.M * sbytes, VK_MEM_DEVICE_LOCAL, &bc.d_w) &&
+        vk_buf_create(rt->ctx, (size_t)bc.M * sbytes, VK_MEM_DEVICE_LOCAL, &bc.d_yw) &&
+        vk_buf_create(rt->ctx, 2u * (size_t)bc.b_count * (size_t)bc.M * cbytes, VK_MEM_DEVICE_LOCAL, &bc.d_src) &&
+        vk_buf_create(rt->ctx, tbl_bytes, VK_MEM_DEVICE_LOCAL, &bc.d_tbl) &&
+        vk_buf_create(rt->ctx, (size_t)bc.M * sizeof(int32_t), VK_MEM_DEVICE_LOCAL, &bc.d_first) &&
+        vk_buf_create(rt->ctx, (size_t)bc.M * cbytes, VK_MEM_DEVICE_LOCAL, &bc.d_shift) &&
+        vk_buf_create(rt->ctx, (size_t)bc.M * (size_t)bc.w * sbytes, VK_MEM_DEVICE_LOCAL, &bc.d_weights)) {
+        memcpy(h_tbl.mapped, tbl_host, tbl_bytes);
+        if (vk_batch_begin(&bc.batch)) {
+            vk_batch_copy(&bc.batch, vk_buf_slice(&h_tbl, 0, tbl_bytes), vk_buf_slice(&bc.d_tbl, 0, tbl_bytes), tbl_bytes);
+            vk_batch_fill(&bc.batch, vk_buf_slice(&bc.d_x, 0, VK_WHOLE_SIZE), (VkDeviceSize)bc.d_x.size, 0u);
+            vk_batch_fill(&bc.batch, vk_buf_slice(&bc.d_w, 0, VK_WHOLE_SIZE), (VkDeviceSize)bc.d_w.size, 0u);
+            vk_batch_fill(&bc.batch, vk_buf_slice(&bc.d_yw, 0, VK_WHOLE_SIZE), (VkDeviceSize)bc.d_yw.size, 0u);
+            if (vk_batch_submit_and_wait(&bc.batch)) {
+                VkInterleavedBenchResult bres = vk_run_interleaved_bench(2u, precomp_bench_run, precomp_bench_conserv, &bc, 5, 1.5, 16, 0.015, 0.06);
+                if (bres.ok) {
+                    chosen = (bres.chosen_idx == 1u);
+                    memset(&ent, 0, sizeof(ent));
+                    snprintf(ent.variant_id, sizeof(ent.variant_id), "%s", chosen ? "fp64" : "df");
+                    snprintf(ent.runner_up_id, sizeof(ent.runner_up_id), "%s", chosen ? "df" : "fp64");
+                    ent.margin_pct = bres.margin_pct;
+                    vk_autotune_cache_put(cpath, ckey, &ent);
+                }
+            }
+        }
+    }
+    vk_buf_destroy(&h_tbl);
+    vk_batch_destroy(&bc.batch);
+    vk_buf_destroy(&bc.d_x);
+    vk_buf_destroy(&bc.d_w);
+    vk_buf_destroy(&bc.d_yw);
+    vk_buf_destroy(&bc.d_src);
+    vk_buf_destroy(&bc.d_tbl);
+    vk_buf_destroy(&bc.d_first);
+    vk_buf_destroy(&bc.d_shift);
+    vk_buf_destroy(&bc.d_weights);
+
+    rt->precomp_probed[pidx] = true;
+    rt->precomp_use_fp64[pidx] = chosen;
+    vk_mutex_unlock(&rt->fp64_probe_mtx);
+    return chosen;
+}
+
 /* ============================================================================
  * Validation & Output Copy Helpers
  * ============================================================================ */
@@ -549,6 +703,7 @@ static int execute_fastchi2_common(VkPrecKind prec, const double* t, const float
 
     const VkDeviceFftConfig* dev_cfg = vk_ctx_config(rt->ctx);
     double fp64_ratio = (prec == VK_PREC_DOUBLE) ? rt_query_fp64_ratio(rt) : 0.0;
+    bool use_fp64_precomp = rt_query_precomp_fp64(rt, prec);
 
     bool has_cond = (cond_out != nullptr);
     VkGpuPlanChoice choice = vk_choose_gpu_periodogram_plan_ex(Nf, M, degree, false, has_cond, mode, prec, dev_cfg, rt->num_slots, fp64_ratio, f0, df);
@@ -570,7 +725,7 @@ static int execute_fastchi2_common(VkPrecKind prec, const double* t, const float
     VkHostFastChi2Data* fc2_host = &tls_host->fc2;
 
     /* Lock-free CPU preprocessing on calling thread */
-    st = vk_preprocess_fastchi2(prec, t, y_f, y_d, dy_f, dy_d, M, degree, choice.nfft, fc2_host);
+    st = vk_preprocess_fastchi2(prec, use_fp64_precomp, t, y_f, y_d, dy_f, dy_d, M, degree, choice.nfft, fc2_host);
     if (st != TLS_VK_OK) {
         set_preprocess_error(st);
         return st;
@@ -614,13 +769,15 @@ static int execute_fastchi2_common(VkPrecKind prec, const double* t, const float
         size_t bs_w = (choice.flat_N_w == choice.flat_N_y) ? 2u : 1u;
         size_t idx_w = SIZE_MAX, idx_y = SIZE_MAX;
         for (int attempt = 0; attempt < 2; ++attempt) {
-            idx_w = slot_get_or_create_plan_idx(slot, &rt->plan_create_mtx, rt->slot_mem_budget, prec, M, choice.flat_N_w, choice.w, bs_w, bs_w, mode, false);
+            idx_w = slot_get_or_create_plan_idx(slot, &rt->plan_create_mtx, rt->slot_mem_budget, prec, M, choice.flat_N_w, choice.w, bs_w, bs_w, mode, false,
+                                                use_fp64_precomp);
             if (idx_w != SIZE_MAX) {
                 if (choice.flat_N_y != choice.flat_N_w) {
-                    (void)slot_get_or_create_plan_idx(slot, &rt->plan_create_mtx, rt->slot_mem_budget, prec, M, choice.flat_N_y, choice.w, 1u, 1u, mode, false);
+                    (void)slot_get_or_create_plan_idx(slot, &rt->plan_create_mtx, rt->slot_mem_budget, prec, M, choice.flat_N_y, choice.w, 1u, 1u, mode, false,
+                                                      use_fp64_precomp);
                     /* Re-locate both by index in case s->plans reallocated or evicted earlier entries */
-                    idx_w = slot_find_plan_idx(slot, prec, choice.flat_N_w, bs_w, mode, false);
-                    idx_y = slot_find_plan_idx(slot, prec, choice.flat_N_y, 1u, mode, false);
+                    idx_w = slot_find_plan_idx(slot, prec, choice.flat_N_w, bs_w, mode, false, use_fp64_precomp);
+                    idx_y = slot_find_plan_idx(slot, prec, choice.flat_N_y, 1u, mode, false, use_fp64_precomp);
                 } else {
                     idx_y = idx_w;
                 }
@@ -639,10 +796,12 @@ static int execute_fastchi2_common(VkPrecKind prec, const double* t, const float
             goto cleanup;
         }
     } else {
-        plan = slot_get_or_create_plan(slot, &rt->plan_create_mtx, rt->slot_mem_budget, prec, M, choice.N_block, choice.w, choice.plan_max_bs, mode, false);
+        plan = slot_get_or_create_plan(slot, &rt->plan_create_mtx, rt->slot_mem_budget, prec, M, choice.N_block, choice.w, choice.plan_max_bs, mode, false,
+                                       use_fp64_precomp);
         if (!plan || !vk_nufft1_ensure_point_capacity(plan, M)) {
             rt_evict_idle_slots(rt, slot);
-            plan = slot_get_or_create_plan(slot, &rt->plan_create_mtx, rt->slot_mem_budget, prec, M, choice.N_block, choice.w, choice.plan_max_bs, mode, false);
+            plan = slot_get_or_create_plan(slot, &rt->plan_create_mtx, rt->slot_mem_budget, prec, M, choice.N_block, choice.w, choice.plan_max_bs, mode, false,
+                                           use_fp64_precomp);
             if (!plan || !vk_nufft1_ensure_point_capacity(plan, M)) {
                 set_last_error("Failed to create or resize Vulkan NuFFT-1 plan");
                 ret = TLS_VK_ERR_ALLOC;
@@ -699,8 +858,8 @@ static int execute_fastchi2_common(VkPrecKind prec, const double* t, const float
                 goto cleanup;
             }
         }
-        if (!vk_record_build_subgrid_sources(rt->ctx, &slot->batch, prec, df_vk, d_in_s, 0u, d_in_s, w_off_elems, d_in_s, yw_off_elems, true, d_src_s, M, 0, 1,
-                                             0.0, 0.0, subgrid_wg)) {
+        if (!vk_record_build_subgrid_sources(rt->ctx, &slot->batch, prec, df_vk, use_fp64_precomp, d_in_s, 0u, d_in_s, w_off_elems, d_in_s, yw_off_elems, true,
+                                             d_src_s, M, 0, 1, 0.0, 0.0, subgrid_wg)) {
             ret = TLS_VK_ERR_RUNTIME;
             goto cleanup;
         }
@@ -767,8 +926,8 @@ static int execute_fastchi2_common(VkPrecKind prec, const double* t, const float
                 /* build_subgrid_sources writes only d_src and reads only d_in (disjoint from
                  * set_points buffers), so placing it before set_points overlaps both on the GPU
                  * and uses set_points' trailing c2c barrier for both! */
-                if (!vk_record_build_subgrid_sources(rt->ctx, &slot->batch, prec, df_vk, d_in_s, 0u, d_in_s, w_off_elems, d_in_s, yw_off_elems, need_yw,
-                                                     d_src_s, M, b_start, b_cnt, qf0, qbdf, subgrid_wg)) {
+                if (!vk_record_build_subgrid_sources(rt->ctx, &slot->batch, prec, df_vk, use_fp64_precomp, d_in_s, 0u, d_in_s, w_off_elems, d_in_s,
+                                                     yw_off_elems, need_yw, d_src_s, M, b_start, b_cnt, qf0, qbdf, subgrid_wg)) {
                     ret = TLS_VK_ERR_RUNTIME;
                     goto cleanup;
                 }
@@ -860,6 +1019,7 @@ static int execute_ihs_common(VkPrecKind prec, const double* t, const float* y_f
 
     const VkDeviceFftConfig* dev_cfg = vk_ctx_config(rt->ctx);
     double fp64_ratio = (prec == VK_PREC_DOUBLE) ? rt_query_fp64_ratio(rt) : 0.0;
+    bool use_fp64_precomp = rt_query_precomp_fp64(rt, prec);
 
     VkGpuPlanChoice choice = vk_choose_gpu_periodogram_plan(Nf, M, degree, true, false, mode, prec, dev_cfg, rt->num_slots, fp64_ratio);
     if (!choice.fits_budget) {
@@ -879,7 +1039,7 @@ static int execute_ihs_common(VkPrecKind prec, const double* t, const float* y_f
     }
     VkHostIhsData* ihs_host = &tls_host->ihs;
 
-    st = vk_preprocess_ihs(prec, t, y_f, y_d, dy_f, dy_d, M, choice.nfft, ihs_host);
+    st = vk_preprocess_ihs(prec, use_fp64_precomp, t, y_f, y_d, dy_f, dy_d, M, choice.nfft, ihs_host);
     if (st != TLS_VK_OK) {
         set_preprocess_error(st);
         return st;
@@ -911,11 +1071,12 @@ static int execute_ihs_common(VkPrecKind prec, const double* t, const float* y_f
         goto cleanup;
     }
 
-    VkNufft1Plan* plan =
-        slot_get_or_create_plan(slot, &rt->plan_create_mtx, rt->slot_mem_budget, prec, M, choice.N_block, choice.w, choice.plan_max_bs, mode, is_half);
+    VkNufft1Plan* plan = slot_get_or_create_plan(slot, &rt->plan_create_mtx, rt->slot_mem_budget, prec, M, choice.N_block, choice.w, choice.plan_max_bs, mode,
+                                                 is_half, use_fp64_precomp);
     if (!plan || !vk_nufft1_ensure_point_capacity(plan, M)) {
         rt_evict_idle_slots(rt, slot);
-        plan = slot_get_or_create_plan(slot, &rt->plan_create_mtx, rt->slot_mem_budget, prec, M, choice.N_block, choice.w, choice.plan_max_bs, mode, is_half);
+        plan = slot_get_or_create_plan(slot, &rt->plan_create_mtx, rt->slot_mem_budget, prec, M, choice.N_block, choice.w, choice.plan_max_bs, mode, is_half,
+                                       use_fp64_precomp);
         if (!plan || !vk_nufft1_ensure_point_capacity(plan, M)) {
             set_last_error("Failed to create or resize Vulkan NuFFT-1 plan");
             ret = TLS_VK_ERR_ALLOC;
@@ -978,8 +1139,8 @@ static int execute_ihs_common(VkPrecKind prec, const double* t, const float* y_f
         };
 
         if (degree == 1) {
-            if (!vk_record_build_subgrid_sources(rt->ctx, &slot->batch, prec, df_vk, d_in_s, 0u, d_in_s, wy_off_elems, (VkBufferSlice){0}, 0u, false, d_src_s,
-                                                 M, b_start, b_cnt, f0, block_df, subgrid_wg)) {
+            if (!vk_record_build_subgrid_sources(rt->ctx, &slot->batch, prec, df_vk, use_fp64_precomp, d_in_s, 0u, d_in_s, wy_off_elems, (VkBufferSlice){0}, 0u,
+                                                 false, d_src_s, M, b_start, b_cnt, f0, block_df, subgrid_wg)) {
                 ret = TLS_VK_ERR_RUNTIME;
                 goto cleanup;
             }
@@ -999,8 +1160,8 @@ static int execute_ihs_common(VkPrecKind prec, const double* t, const float* y_f
                 if (harm > 1) vk_batch_barrier_c2c(&slot->batch);
                 double qf0 = (double)harm * f0;
                 double qbdf = (double)harm * block_df;
-                if (!vk_record_build_subgrid_sources(rt->ctx, &slot->batch, prec, df_vk, d_in_s, 0u, d_in_s, wy_off_elems, (VkBufferSlice){0}, 0u, false,
-                                                     d_src_s, M, b_start, b_cnt, qf0, qbdf, subgrid_wg)) {
+                if (!vk_record_build_subgrid_sources(rt->ctx, &slot->batch, prec, df_vk, use_fp64_precomp, d_in_s, 0u, d_in_s, wy_off_elems, (VkBufferSlice){0},
+                                                     0u, false, d_src_s, M, b_start, b_cnt, qf0, qbdf, subgrid_wg)) {
                     ret = TLS_VK_ERR_RUNTIME;
                     goto cleanup;
                 }

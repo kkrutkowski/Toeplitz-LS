@@ -237,7 +237,8 @@ static inline double vk_eval_gpu_block_cost(int Nf, int M, int degree, bool is_i
     double fft_pass_mult = vk_eval_fft_pass_mult(dev_cfg, prec, (size_t)nfft);
     double fft_cost = n_exec * B * (double)nfft * (0.045 + 0.008 * (double)log_nfft) * fft_pass_mult * (prec_bytes / 8.0) * fp64_alu_mult;
 
-    double spread_alu = (prec == VK_PREC_FLOAT && dev_cfg->has_atomic_f32) || (prec == VK_PREC_DOUBLE && dev_cfg->has_atomic_f64) ? 0.65 : 1.0;
+    double spread_alu =
+        (((prec == VK_PREC_FLOAT || prec == VK_PREC_HALF) && dev_cfg->has_atomic_f32) || (prec == VK_PREC_DOUBLE && dev_cfg->has_atomic_f64)) ? 0.65 : 1.0;
     double spread_cost = n_exec * B * (double)M * (double)w * (0.45 * fp64_alu_mult * spread_alu);
 
     double phase_beta = (prec == VK_PREC_DF) ? 1.8 : ((prec == VK_PREC_DOUBLE) ? (1.0 * fp64_alu_mult) : 0.65);
@@ -326,7 +327,8 @@ static inline double vk_eval_gpu_flat_cost(int Nf, int M, int degree, VkPswfMode
 
     double fft_cost = ((double)nfft_w * (0.045 + 0.008 * (double)log_w) * mw + (double)nfft_y * (0.045 + 0.008 * (double)log_y) * my) * dram_mult *
                       (prec_bytes / 8.0) * fp64_alu_mult;
-    double spread_alu = (prec == VK_PREC_FLOAT && dev_cfg->has_atomic_f32) || (prec == VK_PREC_DOUBLE && dev_cfg->has_atomic_f64) ? 0.65 : 1.0;
+    double spread_alu =
+        (((prec == VK_PREC_FLOAT || prec == VK_PREC_HALF) && dev_cfg->has_atomic_f32) || (prec == VK_PREC_DOUBLE && dev_cfg->has_atomic_f64)) ? 0.65 : 1.0;
     double n_set = (N_w == N_y) ? 1.0 : 2.0;
     double spread_cost = 2.0 * (double)M * (double)w * (0.45 * fp64_alu_mult * spread_alu) * dram_mult;
     double phase_beta = (prec == VK_PREC_DF) ? 1.8 : ((prec == VK_PREC_DOUBLE) ? (1.0 * fp64_alu_mult) : 0.65);

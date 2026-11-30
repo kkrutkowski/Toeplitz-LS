@@ -103,8 +103,8 @@ def _compile_one(task: tuple[str, dict, str, str, str, str, str, str, str]) -> t
                 if anchor in asm:
                     asm = asm.replace(anchor, anchor + "\n" + "\n".join(add_lines), 1)
                 else:
-                    # Insert right before first OpTypeVoid
-                    asm = asm.replace("OpTypeVoid", "\n".join(add_lines) + "\n               OpTypeVoid", 1)
+                    # Insert cleanly before the line defining %void = OpTypeVoid (e.g. SPIR-V 1.6 LocalSizeId)
+                    asm = re.sub(r"(?m)^(\s*%\w+\s*=\s*OpTypeVoid\b)", "\n".join(add_lines) + r"\n\1", asm, count=1)
                 spvasm_path = Path(spv_dir) / f"{name}.spvasm"
                 spvasm_path.write_text(asm, encoding="utf-8")
                 res = subprocess.run([spirv_as, str(spvasm_path), "-o", str(patched_spv)], capture_output=True, text=True)

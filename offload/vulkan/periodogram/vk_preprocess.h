@@ -152,8 +152,8 @@ static inline void vk_host_ihs_free(VkHostIhsData* d) {
     memset(d, 0, sizeof(*d));
 }
 
-static inline int vk_preprocess_fastchi2(VkPrecKind prec, const double* t, const float* y_f, const double* y_d, const float* dy_f, const double* dy_d, int M,
-                                         int degree, int nfft, VkHostFastChi2Data* out) {
+static inline int vk_preprocess_fastchi2(VkPrecKind prec, bool use_fp64_precomp, const double* t, const float* y_f, const double* y_d, const float* dy_f,
+                                         const double* dy_d, int M, int degree, int nfft, VkHostFastChi2Data* out) {
     if (!vk_host_fc2_ensure(out, (size_t)M)) return TLS_VK_ERR_ALLOC;
     if (!isfinite(t[0]) || !isfinite(t[M - 1])) return TLS_VK_ERR_ARGUMENT;
     const bool use_d = (y_d != nullptr && dy_d != nullptr);
@@ -168,7 +168,7 @@ static inline int vk_preprocess_fastchi2(VkPrecKind prec, const double* t, const
         if (!isfinite(tm) || !isfinite(dm) || dm <= 0.0) return TLS_VK_ERR_ARGUMENT;
         if (dm < dy_min) dy_min = dm;
         double xm = tm - t_mid;
-        if (prec == VK_PREC_DOUBLE)
+        if (prec == VK_PREC_DOUBLE || use_fp64_precomp)
             ((double*)out->x)[m] = xm;
         else
             ((VkDf*)out->x)[m] = vk_df_from_double(xm);
@@ -300,8 +300,8 @@ static inline int vk_preprocess_fastchi2(VkPrecKind prec, const double* t, const
     return TLS_VK_OK;
 }
 
-static inline int vk_preprocess_ihs(VkPrecKind prec, const double* t, const float* y_f, const double* y_d, const float* dy_f, const double* dy_d, int M,
-                                    int nfft, VkHostIhsData* out) {
+static inline int vk_preprocess_ihs(VkPrecKind prec, bool use_fp64_precomp, const double* t, const float* y_f, const double* y_d, const float* dy_f,
+                                    const double* dy_d, int M, int nfft, VkHostIhsData* out) {
     if (!vk_host_ihs_ensure(out, (size_t)M)) return TLS_VK_ERR_ALLOC;
     if (!isfinite(t[0]) || !isfinite(t[M - 1])) return TLS_VK_ERR_ARGUMENT;
     const bool use_d = (y_d != nullptr && dy_d != nullptr);
@@ -316,7 +316,7 @@ static inline int vk_preprocess_ihs(VkPrecKind prec, const double* t, const floa
         if (!isfinite(tm) || !isfinite(dm) || dm <= 0.0) return TLS_VK_ERR_ARGUMENT;
         if (dm < dy_min) dy_min = dm;
         double xm = tm - t_mid;
-        if (prec == VK_PREC_DOUBLE)
+        if (prec == VK_PREC_DOUBLE || use_fp64_precomp)
             ((double*)out->x)[m] = xm;
         else
             ((VkDf*)out->x)[m] = vk_df_from_double(xm);

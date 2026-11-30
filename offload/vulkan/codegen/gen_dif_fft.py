@@ -1090,7 +1090,7 @@ void store_epilogue_elem(uint g_out0, uint g_out1, uint d_dec0, uint d_dec1, uin
     )
 
     return {
-        "target_env": "vulkan1.2" if prec == "h" else "vulkan1.1",
+        "target_env": "vulkan1.1",
         "check_nocontract": (prec == "df"),
         "source": src,
     }
@@ -1204,7 +1204,7 @@ void main() {{
     )
 
     return {
-        "target_env": "vulkan1.2" if prec == "h" else "vulkan1.1",
+        "target_env": "vulkan1.1",
         "check_nocontract": (prec == "df"),
         "source": src,
     }

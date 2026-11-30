@@ -52,12 +52,13 @@ def glsl_header(
     atomic_f32: bool = False,
     atomic_f64: bool = False,
     fp16_storage: bool = False,
+    fp64: bool = False,
 ) -> str:
     """Emit #version 450 and required GLSL extensions."""
     lines = ["#version 450"]
-    if prec == "d":
+    if prec == "d" or fp64:
         lines.append("#extension GL_ARB_gpu_shader_fp64 : enable")
-    elif prec == "h":
+    if prec == "h":
         lines.append("#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable")
         if fp16_storage:
             lines.append("#extension GL_EXT_shader_16bit_storage : enable")
@@ -583,6 +584,23 @@ void sincos2pi_branchless(double x, bool neg_sign, out double c_out, out double 
 
     c_out = (ge_half != gt_qtr) ? -c_q1 : c_q1;
     s_out = (ge_half != neg_sign) ? -s_q1 : s_q1;
+}
+"""
+
+
+def glsl_fp64_to_df() -> str:
+    """Exact 29-bit Veltkamp-Dekker split of IEEE binary64 into DF vec2(hi, lo).
+
+    Uses pure double arithmetic guarded by `precise` (SPIR-V NoContraction) so
+    shader compilers never collapse `v - double(float(v))` to zero.
+    """
+    return """
+vec2 fp64_to_df(double v) {
+    precise double c = 536870913.0lf * v;
+    precise double big = c - v;
+    precise double hi_d = c - big;
+    precise double lo_d = v - hi_d;
+    return vec2(float(hi_d), float(lo_d));
 }
 """
 

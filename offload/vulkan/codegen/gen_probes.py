@@ -99,7 +99,7 @@ void main() {
 
     # 3. Native FP16 Known-Answer Test
     shaders["probe_fp16_kat"] = {
-        "target_env": "vulkan1.2",
+        "target_env": "vulkan1.1",
         "check_nocontract": False,
         "source": (
             glsl_header("h", fp16_storage=True)

@@ -44,6 +44,18 @@ const char* vk_kernel_code_hash(void) { return vk_shader_bundle_hash(); }
 
 static vk_once_t g_inst_once = VK_ONCE_INIT;
 static VkInstance g_instance = VK_NULL_HANDLE;
+static uint32_t g_inst_api_ver = VK_API_VERSION_1_1;
+
+static uint32_t parse_forced_api_version(void) {
+    const char* v = getenv("TLS_VK_FORCE_API_VERSION");
+    if (!v || v[0] == '\0') return 0u;
+    if (strcmp(v, "1.1") == 0) return VK_API_VERSION_1_1;
+    if (strcmp(v, "1.2") == 0) return VK_API_VERSION_1_2;
+    if (strcmp(v, "1.3") == 0) return VK_API_VERSION_1_3;
+    return 0u;
+}
+
+static uint32_t effective_api_version(uint32_t dev_ver) { return (dev_ver < g_inst_api_ver) ? dev_ver : g_inst_api_ver; }
 
 static void create_global_instance(void) {
     if (!vk_loader_init()) {
@@ -58,6 +70,10 @@ static void create_global_instance(void) {
             api_ver = VK_API_VERSION_1_3;
         else if (loader_ver >= VK_API_VERSION_1_2)
             api_ver = VK_API_VERSION_1_2;
+    }
+    uint32_t forced_ver = parse_forced_api_version();
+    if (forced_ver >= VK_API_VERSION_1_1 && forced_ver < api_ver) {
+        api_ver = forced_ver;
     }
 
     VkApplicationInfo app = {0};
@@ -104,6 +120,7 @@ static void create_global_instance(void) {
         g_instance = VK_NULL_HANDLE;
         return;
     }
+    g_inst_api_ver = app.apiVersion;
     if (!vk_loader_load_instance(g_instance)) {
         PFN_vkDestroyInstance destroy_fn = vkGetInstanceProcAddr ? (PFN_vkDestroyInstance)vkGetInstanceProcAddr(g_instance, "vkDestroyInstance") : nullptr;
         if (destroy_fn) destroy_fn(g_instance, nullptr);
@@ -114,6 +131,11 @@ static void create_global_instance(void) {
 VkInstance vk_get_instance(void) {
     vk_call_once(&g_inst_once, create_global_instance);
     return g_instance;
+}
+
+uint32_t vk_get_instance_api_version(void) {
+    (void)vk_get_instance();
+    return g_inst_api_ver;
 }
 
 static int device_type_rank(VkPhysicalDeviceType t) {
@@ -186,6 +208,14 @@ static const char* driver_id_tag(VkDriverId id, uint32_t vendor_id) {
 static bool env_flag_set(const char* name) {
     const char* v = getenv(name);
     return v && v[0] != '\0' && strcmp(v, "0") != 0;
+}
+
+VkPrecompMode vk_env_precomp_mode(void) {
+    const char* v = getenv("TLS_VK_PRECOMP");
+    if (!v || v[0] == '\0' || strcmp(v, "auto") == 0) return VK_PRECOMP_AUTO;
+    if (strcmp(v, "df") == 0 || strcmp(v, "dekker") == 0 || strcmp(v, "0") == 0) return VK_PRECOMP_DF;
+    if (strcmp(v, "fp64") == 0 || strcmp(v, "double") == 0 || strcmp(v, "d") == 0 || strcmp(v, "1") == 0) return VK_PRECOMP_FP64;
+    return VK_PRECOMP_AUTO;
 }
 
 static bool has_device_ext(VkPhysicalDevice pdev, const char* ext_name) {
@@ -269,6 +299,7 @@ static void enumerate_devices_once(void) {
         VkPhysicalDeviceProperties props = {0};
         vkGetPhysicalDeviceProperties(pdev, &props);
         if (props.apiVersion < VK_API_VERSION_1_1) continue;
+        uint32_t eff_ver = effective_api_version(props.apiVersion);
 
         uint32_t qf_count = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(pdev, &qf_count, nullptr);
@@ -294,7 +325,7 @@ static void enumerate_devices_once(void) {
         VkPhysicalDevice16BitStorageFeatures f16s = {0};
         f16s.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
 
-        if (props.apiVersion >= VK_API_VERSION_1_2) {
+        if (eff_ver >= VK_API_VERSION_1_2) {
             f2.pNext = &f12;
             f12.pNext = &f16s;
         } else {
@@ -304,7 +335,7 @@ static void enumerate_devices_once(void) {
         vkGetPhysicalDeviceFeatures2(pdev, &f2);
 
         bool has_fp16 = false;
-        if (props.apiVersion >= VK_API_VERSION_1_2) {
+        if (eff_ver >= VK_API_VERSION_1_2) {
             has_fp16 = (f12.shaderFloat16 == VK_TRUE) && (f16s.storageBuffer16BitAccess == VK_TRUE);
         } else {
             has_fp16 = (f16i8.shaderFloat16 == VK_TRUE) && (f16s.storageBuffer16BitAccess == VK_TRUE) &&
@@ -317,7 +348,7 @@ static void enumerate_devices_once(void) {
         VkPhysicalDeviceDriverProperties dp = {0};
         dp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
         void** p2_tail = &p2.pNext;
-        if (props.apiVersion >= VK_API_VERSION_1_2 || has_device_ext(pdev, VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME)) {
+        if (eff_ver >= VK_API_VERSION_1_2 || has_device_ext(pdev, VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME)) {
             *p2_tail = &dp;
             p2_tail = &dp.pNext;
         }
@@ -383,7 +414,7 @@ static void enumerate_devices_once(void) {
         if (env_flag_set("TLS_VK_TEST_DISABLE_FP64")) has_fp64 = false;
         d->has_fp64 = has_fp64;
         d->has_fp16 = has_fp16;
-        d->api_version = props.apiVersion;
+        d->api_version = eff_ver;
         d->vendor_id = props.vendorID;
         d->device_id = props.deviceID;
         snprintf(d->driver_version, sizeof(d->driver_version), "%u.%u.%u_%u", VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion),
@@ -439,6 +470,76 @@ int vk_validate_device_precision(const VkDeviceDescriptor* desc, VkPrecKind prec
     return 0;
 }
 
+static bool str_has_ci(const char* hay, const char* needle) {
+    if (!hay || !needle || !needle[0]) return false;
+    size_t nlen = strlen(needle);
+    for (size_t i = 0; hay[i] != '\0'; ++i) {
+        size_t j = 0;
+        while (j < nlen && hay[i + j] != '\0') {
+            char a = hay[i + j], b = needle[j];
+            if (a >= 'A' && a <= 'Z') a = (char)(a + ('a' - 'A'));
+            if (b >= 'A' && b <= 'Z') b = (char)(b + ('a' - 'A'));
+            if (a != b) break;
+            ++j;
+        }
+        if (j == nlen) return true;
+    }
+    return false;
+}
+
+static size_t clamp_sz(size_t v, size_t lo, size_t hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+static size_t estimate_arch_l2_bytes(const VkDeviceFftConfig* cfg) {
+    size_t cus = (cfg->max_compute_units > 0u) ? cfg->max_compute_units : 1u;
+    size_t vram_cap = (cfg->global_mem_size > 0u) ? (cfg->global_mem_size / 128u) : ((size_t)96 << 20);
+    if (vram_cap < ((size_t)256 << 10)) vram_cap = ((size_t)256 << 10);
+
+    if (cfg->vendor_id == 0x10deu) {
+        /* NVIDIA: Ada/Blackwell/Hopper (~1 MiB/SM) vs A100 vs pre-Ada (~128 KiB/SM) */
+        if (str_has_ci(cfg->device_name, "A100")) return clamp_sz((size_t)40 << 20, (size_t)16 << 20, vram_cap);
+        if (str_has_ci(cfg->device_name, "H100") || str_has_ci(cfg->device_name, "H200") || str_has_ci(cfg->device_name, "B100") ||
+            str_has_ci(cfg->device_name, "B200") || str_has_ci(cfg->device_name, "L40") || str_has_ci(cfg->device_name, "L4") ||
+            str_has_ci(cfg->device_name, "RTX 40") || str_has_ci(cfg->device_name, "RTX 50") || str_has_ci(cfg->device_name, "RTX PRO")) {
+            size_t est = cus * ((size_t)1024 << 10);
+            return clamp_sz(est, (size_t)2 << 20, (vram_cap < ((size_t)96 << 20)) ? vram_cap : ((size_t)96 << 20));
+        }
+        return clamp_sz(cus * ((size_t)128 << 10), (size_t)512 << 10, (size_t)8 << 20);
+    }
+
+    if (cfg->vendor_id == 0x1002u) {
+        /* AMD (fallback when Linux KFD topology is absent): APU vs RDNA2/3/4 vs Vega/GCN/RDNA1 */
+        if (!cfg->is_discrete_gpu) {
+            return clamp_sz(cus * ((size_t)128 << 10), (size_t)256 << 10, (size_t)4 << 20);
+        }
+        if (str_has_ci(cfg->device_name, "RX 6") || str_has_ci(cfg->device_name, "W6") || str_has_ci(cfg->device_name, "RX 7") ||
+            str_has_ci(cfg->device_name, "W7") || str_has_ci(cfg->device_name, "RX 8") || str_has_ci(cfg->device_name, "RX 9") ||
+            (cfg->sub_group_size == 32u && !str_has_ci(cfg->device_name, "RX 5"))) {
+            size_t max_ic = (str_has_ci(cfg->device_name, "RX 6") || str_has_ci(cfg->device_name, "W6")) ? ((size_t)128 << 20) : ((size_t)96 << 20);
+            size_t est = cus * ((size_t)1280 << 10);
+            return clamp_sz(est, (size_t)16 << 20, (vram_cap < max_ic) ? vram_cap : max_ic);
+        }
+        return clamp_sz(cus * ((size_t)64 << 10), (size_t)512 << 10, (size_t)8 << 20);
+    }
+
+    if (cfg->vendor_id == 0x8086u) {
+        if (cfg->is_discrete_gpu || str_has_ci(cfg->device_name, "Arc")) {
+            return clamp_sz(cus * ((size_t)512 << 10), (size_t)4 << 20, (size_t)24 << 20);
+        }
+        return clamp_sz(cus * ((size_t)96 << 10), (size_t)512 << 10, (size_t)8 << 20);
+    }
+
+    if (cfg->vendor_id == 0x106bu || str_has_ci(cfg->device_name, "Apple")) {
+        return clamp_sz(cus * ((size_t)384 << 10), (size_t)4 << 20, (size_t)96 << 20);
+    }
+
+    size_t per_cu = cfg->is_discrete_gpu ? ((size_t)256 << 10) : ((size_t)128 << 10);
+    return clamp_sz(cus * per_cu, (size_t)256 << 10, (size_t)32 << 20);
+}
+
 void vk_device_fft_config_query(const VkDeviceDescriptor* desc, VkDeviceFftConfig* cfg) {
     memset(cfg, 0, sizeof(*cfg));
     VkPhysicalDevice pdev = desc->phys_dev;
@@ -453,6 +554,13 @@ void vk_device_fft_config_query(const VkDeviceDescriptor* desc, VkDeviceFftConfi
     sg_ctrl_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
     VkPhysicalDevicePushDescriptorPropertiesKHR push_desc_props = {0};
     push_desc_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR;
+#ifdef VK_EXT_PCI_BUS_INFO_EXTENSION_NAME
+    VkPhysicalDevicePCIBusInfoPropertiesEXT pci_props = {0};
+    pci_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT;
+    bool has_pci_ext = has_device_ext(pdev, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME);
+#else
+    bool has_pci_ext = false;
+#endif
 
     p2.pNext = &sg_props;
     sg_props.pNext = &m3_props;
@@ -467,11 +575,17 @@ void vk_device_fft_config_query(const VkDeviceDescriptor* desc, VkDeviceFftConfi
         *ptail = &push_desc_props;
         ptail = &push_desc_props.pNext;
     }
+#ifdef VK_EXT_PCI_BUS_INFO_EXTENSION_NAME
+    if (has_pci_ext) {
+        *ptail = &pci_props;
+        ptail = &pci_props.pNext;
+    }
+#endif
     vkGetPhysicalDeviceProperties2(pdev, &p2);
     cfg->has_push_descriptor = has_push_desc_ext && (push_desc_props.maxPushDescriptors >= 16u);
 
     const VkPhysicalDeviceProperties* props = &p2.properties;
-    cfg->api_version = props->apiVersion;
+    cfg->api_version = effective_api_version(props->apiVersion);
     cfg->vendor_id = props->vendorID;
     cfg->device_id = props->deviceID;
     cfg->vk_device_type = props->deviceType;
@@ -598,6 +712,36 @@ void vk_device_fft_config_query(const VkDeviceDescriptor* desc, VkDeviceFftConfi
         cfg->bank_model = VK_BANK_16x4;
     } else {
         cfg->bank_model = VK_BANK_32x4;
+    }
+
+    const char* env_l2 = getenv("TLS_VK_L2_KB");
+    if (env_l2 && env_l2[0] != '\0') {
+        long kb = strtol(env_l2, nullptr, 10);
+        if (kb > 0) cfg->l2_cache_size = (size_t)kb << 10;
+    }
+    if (cfg->l2_cache_size == 0u && !cfg->is_gpu) {
+        cfg->l2_cache_size = vk_os_cpu_llc_bytes();
+    }
+#ifdef VK_EXT_PCI_BUS_INFO_EXTENSION_NAME
+    if (cfg->l2_cache_size == 0u && cfg->is_gpu && cfg->vendor_id == 0x1002u) {
+        size_t kfd_l2 = 0u, kfd_line = 0u;
+        if (vk_os_amd_kfd_l2_bytes(cfg->vendor_id, cfg->device_id, has_pci_ext, pci_props.pciDomain, pci_props.pciBus, pci_props.pciDevice,
+                                   pci_props.pciFunction, &kfd_l2, &kfd_line)) {
+            cfg->l2_cache_size = kfd_l2;
+            if (kfd_line > 0u) cfg->cache_line_size = kfd_line;
+        }
+    }
+#else
+    if (cfg->l2_cache_size == 0u && cfg->is_gpu && cfg->vendor_id == 0x1002u) {
+        size_t kfd_l2 = 0u, kfd_line = 0u;
+        if (vk_os_amd_kfd_l2_bytes(cfg->vendor_id, cfg->device_id, false, 0u, 0u, 0u, 0u, &kfd_l2, &kfd_line)) {
+            cfg->l2_cache_size = kfd_l2;
+            if (kfd_line > 0u) cfg->cache_line_size = kfd_line;
+        }
+    }
+#endif
+    if (cfg->l2_cache_size == 0u) {
+        cfg->l2_cache_size = estimate_arch_l2_bytes(cfg);
     }
 }
 
